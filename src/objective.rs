@@ -10,6 +10,9 @@ use crate::types::{CellAlign, LineMetrics, TableMetrics};
 
 const WIDTH_UNIT_PC: f64 = 0.05;
 
+/// 隣接グリフ間隔が異常に広い行とみなす下限（pt）。自然隔間を差し引いた余剰に適用。
+pub const TRACKING_GAP_MIN: f64 = 5.0;
+
 /// 列内容幅の安全余白。下限、フィット誤差、受け入れ判定の三か所で同じ値を使う。
 pub const FIT_MARGIN_PT: f64 = 2.0;
 
@@ -50,19 +53,37 @@ pub struct ObjectiveBreakdown {
     /// 表全体右余白（pt）
     pub table_slack: f64,
     pub extra_lines: f64,
+    /// 括弧が開いたまま行が切れている数（式・シグネチャが途中で割れた切れ目）。
+    pub split_expr_breaks: f64,
     /// 複数行セル内の1文字行数（PDF/analytic 共通定義）。
     pub one_char_lines: f64,
     pub cell_slack: f64,
     pub table_height: f64,
+    /// 行ごとの実効行数（改行ありセルは lines 数、なしは 1）の合計。
+    pub table_height_lines: f64,
     pub intra_line_imbalance: f64,
     pub inter_line_imbalance: f64,
     /// 各列でセル右余白の max−min を足した値（pt または離散単位）。
     pub inter_cell_slack_imbalance: f64,
+    /// `tracking_bad` 行の余剰隔間合計（pt）。
+    pub tracking_pt: f64,
 }
 
 impl ObjectiveBreakdown {
     pub fn hard_violated(&self, tol: f64) -> bool {
-        self.column_excess > tol
+        self.layout_hard_violated(tol)
+    }
+
+    pub fn layout_hard_violated(&self, tol: f64) -> bool {
+        if self.overflow > tol {
+            return true;
+        }
+        for &over in &self.column_overflow_by_col {
+            if over > tol {
+                return true;
+            }
+        }
+        false
     }
 
     /// PDF 計測の列フィット。
@@ -89,8 +110,11 @@ impl ObjectiveBreakdown {
         false
     }
 
+    /// 反復中の候補採用・`acceptable` 判定用。列フィット離散化と1字行を見る。
     pub fn pdf_hard_violated(&self, pt_per_pc_col: &[f64], tol: f64) -> bool {
-        self.column_excess_discrete_violated(pt_per_pc_col, tol) || self.one_char_lines > 0.5
+        self.column_excess_discrete_violated(pt_per_pc_col, tol)
+            || self.one_char_lines > 0.5
+            || self.overflow > tol
     }
 }
 
@@ -113,13 +137,14 @@ pub fn from_metrics(metrics: &TableMetrics) -> ObjectiveBreakdown {
     let page = overflow; // page 項は overflow と同じソース
 
     let mut extra_lines = 0.0;
+    let mut split_expr_breaks = 0.0;
     let mut intra = 0.0;
     let mut col_max_end = vec![0.0_f64; metrics.columns];
 
     for cell in &metrics.cells {
-        if crate::cell_break::cell_has_wrap(cell, crate::cell_break::column_box_pt(metrics, cell.col)) {
-            extra_lines += cell.lines.len().saturating_sub(1) as f64;
-        }
+        extra_lines +=
+            crate::cell_break::cell_observed_extra_lines(cell, metrics) as f64;
+        split_expr_breaks += crate::cell_break::cell_split_expression_breaks(cell, metrics) as f64;
         let col = cell.col;
         if col + 1 >= metrics.column_bounds.len() {
             continue;
@@ -150,8 +175,10 @@ pub fn from_metrics(metrics: &TableMetrics) -> ObjectiveBreakdown {
     let one_char_lines = pdf_one_char_lines(metrics);
     let table_slack = metrics.table_slack_right.max(0.0);
     let table_height = table_height_pt(metrics);
+    let table_height_lines = table_height_lines_from_metrics(metrics);
     let inter_line_imbalance = inter_cell_line_imbalance(metrics);
     let inter_cell_slack_imbalance = inter_cell_slack_imbalance_pt(metrics);
+    let tracking_pt = tracking_pt_from_metrics(metrics);
 
     for cell in &metrics.cells {
         let col = cell.col;
@@ -161,9 +188,8 @@ pub fn from_metrics(metrics: &TableMetrics) -> ObjectiveBreakdown {
         let rule_left = metrics.column_bounds[col];
         let rule_right = metrics.column_bounds[col + 1];
         for line in &cell.lines {
-            let end = line.advance_end().max(line.x_used);
-            if end > rule_right + eps {
-                overflow += end - rule_right;
+            if line.x_used > rule_right + eps {
+                overflow += line.x_used - rule_right;
             }
             if line.x_left + eps < rule_left {
                 overflow += rule_left - line.x_left;
@@ -179,13 +205,98 @@ pub fn from_metrics(metrics: &TableMetrics) -> ObjectiveBreakdown {
         column_overflow_by_col,
         table_slack,
         extra_lines,
+        split_expr_breaks,
         one_char_lines,
         cell_slack,
         table_height,
+        table_height_lines,
         intra_line_imbalance: intra,
         inter_line_imbalance,
         inter_cell_slack_imbalance,
+        tracking_pt,
     }
+}
+
+pub fn cell_col_width_pt(metrics: &TableMetrics, col: usize) -> f64 {
+    if col + 1 >= metrics.column_bounds.len() {
+        return 0.0;
+    }
+    metrics.column_bounds[col + 1] - metrics.column_bounds[col]
+}
+
+/// `line.max_gap` は隣接 glyph 間隔のうち、文字ごとの自然隔間を超えた分の最大（pt）。
+pub fn tracking_bad(line: &LineMetrics, col_w: f64) -> bool {
+    if line.max_gap <= TRACKING_GAP_MIN {
+        return false;
+    }
+    let span = line.x_used - line.x_left;
+    if span >= col_w * 0.85 {
+        return true;
+    }
+    let n = line.text.chars().count();
+    n >= 2 && line.max_gap > line.ink_width / n as f64 * 1.8
+}
+
+fn table_body_height_median_est(metrics: &TableMetrics) -> f64 {
+    let mut samples = Vec::new();
+    for cell in &metrics.cells {
+        for line in &cell.lines {
+            for g in &line.glyphs {
+                let ink = (g.width - g.gap_after).max(0.0);
+                if ink > 0.0 {
+                    samples.push(ink);
+                }
+            }
+        }
+    }
+    if samples.is_empty() {
+        10.0
+    } else {
+        let mut v = samples;
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v[v.len() / 2]
+    }
+}
+
+fn line_excess_max_gap(line: &LineMetrics, natural: &std::collections::HashMap<char, f64>) -> f64 {
+    if line.glyphs.len() >= 2 {
+        crate::observe::excess_max_gap_from_glyphs(&line.glyphs, natural)
+    } else {
+        line.max_gap
+    }
+}
+
+pub fn tracking_pt_from_metrics(metrics: &TableMetrics) -> f64 {
+    let body_h = table_body_height_median_est(metrics);
+    let natural = crate::observe::natural_gap_by_char_from_cells(&metrics.cells, body_h);
+    let mut tracking_sum = 0.0;
+    for cell in &metrics.cells {
+        let col_w = cell_col_width_pt(metrics, cell.col);
+        for line in &cell.lines {
+            let excess = line_excess_max_gap(line, &natural);
+            let mut probe = line.clone();
+            probe.max_gap = excess;
+            if tracking_bad(&probe, col_w) {
+                tracking_sum += excess;
+            }
+        }
+    }
+    tracking_sum
+}
+
+fn table_height_lines_from_metrics(metrics: &TableMetrics) -> f64 {
+    let mut per_row: Vec<f64> = vec![0.0; metrics.rows.max(1)];
+    for cell in &metrics.cells {
+        let n = if cell.lines.is_empty() {
+            1.0
+        } else {
+            cell.lines.len() as f64
+        };
+        if cell.row < per_row.len() {
+            per_row[cell.row] = per_row[cell.row].max(n);
+        }
+    }
+    per_row.iter().sum()
 }
 
 /// ソルバ／選抜が使う目的値。
@@ -206,7 +317,7 @@ pub fn analytic_hards_match_pdf(
     pt_per_pc_col: &[f64],
     tol: f64,
 ) -> bool {
-    !pdf.pdf_hard_violated(pt_per_pc_col, tol)
+    !pdf.layout_hard_violated(tol)
         && !analytic.column_excess_discrete_violated(pt_per_pc_col, tol)
 }
 
@@ -313,6 +424,10 @@ pub fn from_analytic_layouts(
         .sum();
 
     ObjectiveBreakdown {
+        split_expr_breaks: cell_layouts
+            .iter()
+            .map(|l| l.split_expr_breaks as f64)
+            .sum(),
         overflow,
         page: 0.0,
         column_excess,
@@ -323,9 +438,11 @@ pub fn from_analytic_layouts(
         one_char_lines,
         cell_slack,
         table_height,
+        table_height_lines: table_height,
         intra_line_imbalance: intra,
         inter_line_imbalance,
         inter_cell_slack_imbalance,
+        tracking_pt: 0.0,
     }
 }
 
@@ -363,6 +480,7 @@ pub fn better(a: &ObjectiveBreakdown, b: &ObjectiveBreakdown) -> bool {
 
 pub fn from_penalty_breakdown(p: &crate::types::PenaltyBreakdown) -> ObjectiveBreakdown {
     ObjectiveBreakdown {
+        split_expr_breaks: 0.0,
         overflow: p.overflow,
         page: p.page,
         column_excess: p.column_excess,
@@ -373,9 +491,11 @@ pub fn from_penalty_breakdown(p: &crate::types::PenaltyBreakdown) -> ObjectiveBr
         one_char_lines: p.one_char_line,
         cell_slack: p.slack,
         table_height: p.table_height,
+        table_height_lines: 0.0,
         intra_line_imbalance: p.line_length_imbalance,
         inter_line_imbalance: p.inter_line_imbalance,
         inter_cell_slack_imbalance: 0.0,
+        tracking_pt: p.tracking,
     }
 }
 
@@ -400,6 +520,123 @@ pub fn column_excess_per_column(metrics: &TableMetrics) -> Vec<f64> {
     column_fit_pt(metrics).1
 }
 
+/// 列ごとの PDF 離散許容余白（pt）。`column_excess_discrete_violated` と Z3 硬制約で共通。
+pub fn column_discrete_allow_pt(pt_per_pc: f64) -> f64 {
+    FIT_MARGIN_PT + width_unit_pc() * pt_per_pc.max(1e-9)
+}
+
+/// 実組版のハード違反から、応答表の単調性に基づく幅カットを導く。
+///
+/// 列 `j` の内容幅は `content_scale * w_j + offset` で `w_j` に関して非減少。
+/// レイアウト区間内では最長行幅は一定なので、正の余白 `content − max_line` は `w_j` について非減少 → 余白過多では `w_j` を上界で切る。
+/// 行が内容幅を超える側の違反では `w_j` を下げると悪化する → 下界カット。
+/// 1 文字行数は列幅の非増加関数（応答表の幅単調性）→ 違反列は下界カット。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WidthCut {
+    ColumnAtMost {
+        col: usize,
+        max_units: i64,
+    },
+    ColumnAtLeast {
+        col: usize,
+        min_units: i64,
+    },
+}
+
+pub fn merge_width_cuts(cuts: Vec<WidthCut>) -> Vec<WidthCut> {
+    let mut max_le: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
+    let mut min_ge: std::collections::HashMap<usize, i64> = std::collections::HashMap::new();
+    for cut in cuts {
+        match cut {
+            WidthCut::ColumnAtMost { col, max_units } => {
+                max_le
+                    .entry(col)
+                    .and_modify(|v| *v = (*v).min(max_units))
+                    .or_insert(max_units);
+            }
+            WidthCut::ColumnAtLeast { col, min_units } => {
+                min_ge
+                    .entry(col)
+                    .and_modify(|v| *v = (*v).max(min_units))
+                    .or_insert(min_units);
+            }
+        }
+    }
+    let mut out: Vec<WidthCut> = max_le
+        .into_iter()
+        .map(|(col, max_units)| WidthCut::ColumnAtMost { col, max_units })
+        .collect();
+    out.extend(min_ge.into_iter().map(|(col, min_units)| WidthCut::ColumnAtLeast {
+        col,
+        min_units,
+    }));
+    out.sort_by_key(|c| match c {
+        WidthCut::ColumnAtMost { col, .. } => (*col, 0i64),
+        WidthCut::ColumnAtLeast { col, min_units } => (*col, *min_units + 1_000_000),
+    });
+    out
+}
+
+pub fn monotonic_width_cuts_from_pdf(
+    widths_pc: &[f64],
+    pdf: &ObjectiveBreakdown,
+    metrics: &TableMetrics,
+    pt_per_pc_col: &[f64],
+    tol: f64,
+) -> Vec<WidthCut> {
+    let mut cuts = Vec::new();
+    for j in 0..widths_pc.len().min(metrics.columns) {
+        let allow = column_discrete_allow_pt(pt_per_pc_col.get(j).copied().unwrap_or(1.0));
+        let ex = pdf.column_excess_by_col.get(j).copied().unwrap_or(0.0);
+        let over = pdf.column_overflow_by_col.get(j).copied().unwrap_or(0.0);
+        let w_u = pc_to_units(widths_pc[j]);
+        if over > tol {
+            cuts.push(WidthCut::ColumnAtLeast {
+                col: j,
+                min_units: w_u + 1,
+            });
+            continue;
+        }
+        if ex <= allow + tol {
+            continue;
+        }
+        let (_, content_right) = column_content_bounds(metrics, j);
+        let mut max_end = 0.0_f64;
+        for cell in metrics.cells.iter().filter(|c| c.col == j) {
+            for line in &cell.lines {
+                max_end = max_end.max(line.advance_end().max(line.x_used));
+            }
+        }
+        let slack = content_right - max_end;
+        if slack > allow {
+            if w_u > req_pc_to_units(0.0) {
+                cuts.push(WidthCut::ColumnAtMost {
+                    col: j,
+                    max_units: w_u - 1,
+                });
+            }
+        } else {
+            cuts.push(WidthCut::ColumnAtLeast {
+                col: j,
+                min_units: w_u + 1,
+            });
+        }
+    }
+    if pdf.one_char_lines > 0.5 {
+        for cell in &metrics.cells {
+            let box_w = crate::cell_break::column_box_pt(metrics, cell.col);
+            if crate::cell_break::pdf_cell_one_char_lines(cell, box_w) > 0 {
+                let w_u = pc_to_units(widths_pc.get(cell.col).copied().unwrap_or(0.0));
+                cuts.push(WidthCut::ColumnAtLeast {
+                    col: cell.col,
+                    min_units: w_u + 1,
+                });
+            }
+        }
+    }
+    merge_width_cuts(cuts)
+}
+
 fn column_fit_pt(metrics: &TableMetrics) -> (f64, Vec<f64>, Vec<f64>) {
     let mut excess = vec![0.0; metrics.columns];
     let mut overflow = vec![0.0; metrics.columns];
@@ -407,15 +644,23 @@ fn column_fit_pt(metrics: &TableMetrics) -> (f64, Vec<f64>, Vec<f64>) {
         let (_, content_right) = column_content_bounds(metrics, col_idx);
         let rule_right = metrics.column_bounds[col_idx + 1];
         let mut max_end = 0.0_f64;
+        let mut max_x_used = 0.0_f64;
+        let mut has_body = false;
         for cell in metrics.cells.iter().filter(|c| c.col == col_idx) {
             for line in &cell.lines {
+                has_body = true;
                 max_end = max_end.max(line.advance_end().max(line.x_used));
+                max_x_used = max_x_used.max(line.x_used);
             }
         }
         // 内容箱との差（余白・わずかな食い込み）は離散 1 unit で許容する。
-        excess[col_idx] = (content_right - max_end).abs();
-        // 隣列へのはみ出しは右罫を越えた分だけ。
-        overflow[col_idx] = (max_end - rule_right).max(0.0);
+        excess[col_idx] = if has_body {
+            (content_right - max_end).abs()
+        } else {
+            0.0
+        };
+        // 隣列へのはみ出しは見えている字の右端が右罫を越えた分だけ。
+        overflow[col_idx] = (max_x_used - rule_right).max(0.0);
     }
     let excess_total: f64 = excess.iter().sum();
     (excess_total, excess, overflow)
@@ -521,7 +766,7 @@ fn inter_cell_line_imbalance(metrics: &TableMetrics) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{CellAlign, CellMetrics, LineMetrics, PageOverflow, TableMetrics};
+    use crate::types::{CellAlign, CellMetrics, GlyphMetric, LineMetrics, PageOverflow, TableMetrics};
 
     #[test]
     fn column_excess_detects_slack_beyond_longest_cell() {
@@ -720,6 +965,214 @@ mod tests {
         };
         let o = from_metrics(&metrics);
         assert!((o.inter_cell_slack_imbalance - 55.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn tracking_pt_zero_when_excess_gaps_match_natural() {
+        let glyph = |ch: char, gap: f64| GlyphMetric {
+            ch,
+            width: 16.0,
+            gap_after: gap,
+            x0: 0.0,
+        };
+        let line = LineMetrics {
+            y: 0.0,
+            x_left: 0.0,
+            x_used: 30.0,
+            x_advance_used: 30.0,
+            text: "ab".into(),
+            max_gap: 0.0,
+            ink_width: 20.0,
+            glyphs: vec![glyph('a', 6.0), glyph('b', 0.0)],
+        };
+        let cells = vec![CellMetrics {
+            row: 0,
+            col: 0,
+            align: CellAlign::Left,
+            lines: vec![line.clone(), line.clone(), line.clone()],
+        }];
+        let metrics = TableMetrics {
+            page: 0,
+            table_index: 0,
+            columns: 1,
+            rows: 1,
+            column_bounds: vec![0.0, 200.0],
+            vline_x_positions: Vec::new(),
+            used_vline_bounds: false,
+            cells,
+            page_overflow: PageOverflow {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+            table_slack_right: 0.0,
+            text_area_left: 0.0,
+            text_area_right: 100.0,
+            table_ink_right: 50.0,
+            content_inset_left: 0.0,
+            content_inset_right: 0.0,
+        };
+        assert_eq!(tracking_pt_from_metrics(&metrics), 0.0);
+    }
+
+    #[test]
+    fn overflow_uses_ink_not_advance_end() {
+        let rule_right = 267.17;
+        let advance_only = TableMetrics {
+            page: 0,
+            table_index: 0,
+            columns: 1,
+            rows: 1,
+            column_bounds: vec![0.0, rule_right],
+            vline_x_positions: Vec::new(),
+            used_vline_bounds: false,
+            cells: vec![CellMetrics {
+                row: 0,
+                col: 0,
+                align: CellAlign::Left,
+                lines: vec![LineMetrics {
+                    y: 0.0,
+                    x_left: 0.0,
+                    x_used: 263.15,
+                    x_advance_used: 269.20,
+                    text: "ReadDir(...)".into(),
+                    max_gap: 0.0,
+                    ink_width: 263.15,
+                    glyphs: Vec::new(),
+                }],
+            }],
+            page_overflow: PageOverflow {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+            table_slack_right: 0.0,
+            text_area_left: 0.0,
+            text_area_right: 300.0,
+            table_ink_right: rule_right,
+            content_inset_left: 0.0,
+            content_inset_right: 0.0,
+        };
+        let o_advance = from_metrics(&advance_only);
+        assert_eq!(o_advance.overflow, 0.0, "advance past rule but ink inside");
+        assert_eq!(o_advance.column_overflow_by_col[0], 0.0);
+
+        let mut ink_over = advance_only;
+        ink_over.cells = vec![CellMetrics {
+            row: 0,
+            col: 0,
+            align: CellAlign::Left,
+            lines: vec![LineMetrics {
+                y: 0.0,
+                x_left: 0.0,
+                x_used: 272.0,
+                x_advance_used: 275.0,
+                text: "wide".into(),
+                max_gap: 0.0,
+                ink_width: 272.0,
+                glyphs: Vec::new(),
+            }],
+        }];
+        let o_ink = from_metrics(&ink_over);
+        let expected = 272.0 - rule_right;
+        assert!((o_ink.overflow - expected).abs() < 1e-9);
+        assert!((o_ink.column_overflow_by_col[0] - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn empty_column_does_not_count_full_box_as_excess() {
+        let metrics = TableMetrics {
+            page: 0,
+            table_index: 0,
+            columns: 2,
+            rows: 1,
+            column_bounds: vec![0.0, 100.0, 200.0],
+            vline_x_positions: Vec::new(),
+            used_vline_bounds: false,
+            cells: vec![CellMetrics {
+                row: 0,
+                col: 1,
+                align: CellAlign::Left,
+                lines: vec![LineMetrics {
+                    y: 0.0,
+                    x_left: 0.0,
+                    x_used: 40.0,
+                    x_advance_used: 40.0,
+                    text: "x".into(),
+                    max_gap: 0.0,
+                    ink_width: 40.0,
+                    glyphs: Vec::new(),
+                }],
+            }],
+            page_overflow: PageOverflow {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+            table_slack_right: 0.0,
+            text_area_left: 0.0,
+            text_area_right: 300.0,
+            table_ink_right: 200.0,
+            content_inset_left: 0.0,
+            content_inset_right: 0.0,
+        };
+        let o = from_metrics(&metrics);
+        assert_eq!(o.column_excess_by_col[0], 0.0);
+        assert!(o.column_excess_by_col[1] > 0.0);
+    }
+
+    #[test]
+    fn monotonic_cut_narrows_on_positive_slack_excess() {
+        let metrics = TableMetrics {
+            page: 0,
+            table_index: 0,
+            columns: 1,
+            rows: 1,
+            column_bounds: vec![0.0, 100.0],
+            vline_x_positions: Vec::new(),
+            used_vline_bounds: false,
+            cells: vec![CellMetrics {
+                row: 0,
+                col: 0,
+                align: CellAlign::Left,
+                lines: vec![LineMetrics {
+                    y: 0.0,
+                    x_left: 0.0,
+                    x_used: 40.0,
+                    x_advance_used: 40.0,
+                    text: "short".into(),
+                    max_gap: 0.0,
+                    ink_width: 40.0,
+                    glyphs: Vec::new(),
+                }],
+            }],
+            page_overflow: PageOverflow {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+            table_slack_right: 0.0,
+            text_area_left: 0.0,
+            text_area_right: 200.0,
+            table_ink_right: 100.0,
+            content_inset_left: 0.0,
+            content_inset_right: 0.0,
+        };
+        let mut pdf = from_metrics(&metrics);
+        pdf.column_excess_by_col = vec![50.0];
+        pdf.column_overflow_by_col = vec![0.0];
+        let cuts = monotonic_width_cuts_from_pdf(&[8.0], &pdf, &metrics, &[10.0], 0.01);
+        assert!(
+            cuts.iter().any(|c| matches!(
+                c,
+                WidthCut::ColumnAtMost { col: 0, max_units } if *max_units < pc_to_units(8.0)
+            )),
+            "expected ColumnAtMost cut, got {cuts:?}"
+        );
     }
 
     #[test]

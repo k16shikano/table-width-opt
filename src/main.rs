@@ -98,6 +98,8 @@ enum Command {
         weights: Option<PathBuf>,
         #[arg(long)]
         json: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        measure_align: bool,
     },
     /// Optimize colspec via PDF measurement loop
     Optimize {
@@ -201,6 +203,7 @@ fn main() -> Result<()> {
             out_pdf,
             weights,
             json,
+            measure_align,
         } => eval::run(
             &tex,
             &preamble,
@@ -211,6 +214,7 @@ fn main() -> Result<()> {
             &out_pdf,
             weights.as_deref(),
             json.as_deref(),
+            measure_align,
         ),
         Command::Optimize {
             tex,

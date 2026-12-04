@@ -1,5 +1,5 @@
-use crate::colspec::column_count;
-use crate::compile::{compile_table_body, default_texinputs_for_tex};
+use crate::colspec::{column_count, ColSpec};
+use crate::compile::{compile_table_body, compile_table_body_quiet, default_texinputs_for_tex};
 use crate::extract::{read_tables_from_file, select_table};
 use crate::observe::observe_pdf;
 use crate::report::print_human;
@@ -62,6 +62,7 @@ pub fn run(
     out_pdf: &Path,
     weights: Option<&Path>,
     json_out: Option<&Path>,
+    measure_align: bool,
 ) -> Result<()> {
     let tables = read_tables_from_file(tex)?;
     let table = select_table(&tables, table_index, label)?;
@@ -79,13 +80,32 @@ pub fn run(
         .or_else(|| default_texinputs_for_tex(tex, preamble))
         .filter(|p| p.is_dir());
 
-    compile_table_body(
-        preamble,
-        &table.body,
-        use_colspec,
-        out_pdf,
-        texinputs.as_deref(),
-    )?;
+    let compile_colspec = if measure_align {
+        let mut c = ColSpec::parse(use_colspec)?;
+        c.force_left_align();
+        c.format()
+    } else {
+        use_colspec.to_string()
+    };
+    if measure_align {
+        compile_table_body_quiet(
+            preamble,
+            &table.body,
+            &compile_colspec,
+            out_pdf,
+            texinputs.as_deref(),
+            false,
+            true,
+        )?;
+    } else {
+        compile_table_body(
+            preamble,
+            &table.body,
+            &compile_colspec,
+            out_pdf,
+            texinputs.as_deref(),
+        )?;
+    }
 
     let metrics_list = observe_pdf(out_pdf, 0, Some(0), Some(expected_cols))?;
     let metrics = metrics_list

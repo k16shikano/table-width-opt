@@ -9,8 +9,6 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
 
-const TRACKING_GAP_MIN: f64 = 5.0;
-
 pub fn run(metrics_path: &Path, weights_path: Option<&Path>) -> Result<()> {
     let metrics: TableMetrics =
         serde_json::from_str(&fs::read_to_string(metrics_path).context("read metrics")?)?;
@@ -46,7 +44,7 @@ fn breakdown_from_objective(
 ) -> PenaltyBreakdown {
     let mut break_sum = 0.0;
     let one_char_sum = pdf_one_char_lines(metrics);
-    let mut tracking_sum = 0.0;
+    let tracking_sum = obj.tracking_pt;
 
     for cell in &metrics.cells {
         if cell.lines.len() > 1 {
@@ -55,13 +53,11 @@ fn breakdown_from_objective(
                     break_sum += 1.0;
                 }
             }
-            if unnecessary_wrap(&cell.lines, cell_col_width(metrics, cell.col)) {
+            if crate::cell_break::unnecessary_wrap_in_box(
+                &cell.lines,
+                crate::cell_break::column_box_pt(metrics, cell.col),
+            ) {
                 break_sum += 1.0;
-            }
-        }
-        for line in &cell.lines {
-            if tracking_bad(line, cell_col_width(metrics, cell.col)) {
-                tracking_sum += line.max_gap;
             }
         }
     }
@@ -141,7 +137,7 @@ fn build_column_reports(metrics: &TableMetrics) -> Vec<ColumnReport> {
 
         for (line_idx, line) in cell.lines.iter().enumerate() {
             let line_end = line.advance_end().max(line.x_used);
-            // はみ出しは隣列に食い込む量なので罫線基準。
+            // 列レポートの overflow は advance 基準。墨基準の罰則は objective 側（metrics 行）が担う。
             let over_r = (line_end - rule_right).max(0.0);
             let over_l = (rule_left - line.x_left).max(0.0);
 
@@ -191,25 +187,6 @@ fn build_column_reports(metrics: &TableMetrics) -> Vec<ColumnReport> {
     columns
 }
 
-fn cell_col_width(metrics: &TableMetrics, col: usize) -> f64 {
-    if col + 1 >= metrics.column_bounds.len() {
-        return 0.0;
-    }
-    metrics.column_bounds[col + 1] - metrics.column_bounds[col]
-}
-
-fn tracking_bad(line: &crate::types::LineMetrics, col_w: f64) -> bool {
-    if line.max_gap <= TRACKING_GAP_MIN {
-        return false;
-    }
-    let span = line.x_used - line.x_left;
-    if span >= col_w * 0.85 {
-        return true;
-    }
-    let n = line.text.chars().count();
-    n >= 2 && line.max_gap > line.ink_width / n as f64 * 1.8
-}
-
 fn prohibited_line_start(text: &str) -> bool {
     let Some(ch) = text.chars().next() else {
         return false;
@@ -220,25 +197,3 @@ fn prohibited_line_start(text: &str) -> bool {
     )
 }
 
-fn unnecessary_wrap(lines: &[crate::types::LineMetrics], col_w: f64) -> bool {
-    if lines.len() <= 1 {
-        return false;
-    }
-    let intrinsic: f64 = lines
-        .iter()
-        .map(|l| {
-            if l.ink_width > 0.0 {
-                l.ink_width
-            } else {
-                l.x_used - l.x_left
-            }
-        })
-        .sum();
-    let min_x = lines.iter().map(|l| l.x_left).fold(f64::INFINITY, f64::min);
-    let max_x = lines
-        .iter()
-        .map(|l| l.x_used)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let span = max_x - min_x;
-    intrinsic <= col_w * 0.98 || span <= col_w * 0.98
-}

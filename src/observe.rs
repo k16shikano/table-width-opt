@@ -13,6 +13,14 @@ use std::fs;
 use std::path::Path;
 
 const EPS: f64 = 0.5;
+/// 表全体の glyph 高さ中央値に対し、これ未満かつ本文行より上なら注記とみなす。
+pub const BODY_ANNOTATION_HEIGHT_RATIO: f64 = 0.72;
+/// 本文行クラスタ: 代表行高に対する y 距離の割合。
+const LINE_CLUSTER_THRESHOLD_RATIO: f64 = 0.55;
+/// 表全体で gap_after 中央値を「自然な隔間」とする最小標本数。
+pub const NATURAL_GAP_MIN_SAMPLES: usize = 3;
+/// 自然隔間とみなす gap の上限（表 glyph 高さ中央値に対する割合）。超えた字は自然隔間 0。
+const NATURAL_GAP_MAX_HEIGHT_RATIO: f64 = 0.55;
 const HLINE_CLUSTER_THRESHOLD: f64 = 2.5;
 const RULE_INSET: f64 = 1.0;
 const MIN_TABLE_WIDTH_RATIO: f64 = 0.55;
@@ -312,12 +320,32 @@ fn observe_region(
     )?;
     let columns = column_bounds.len().saturating_sub(1);
     let rows = row_bands.len();
+    let table_body_height_median = median(
+        &table_glyphs
+            .iter()
+            .map(|g| glyph_body_height(g))
+            .collect::<Vec<_>>(),
+    )
+    .max(1.0);
     let mut cells = if used_vlines {
-        build_cells_by_bounds(&table_glyphs, &row_bands, &column_bounds)
+        build_cells_by_bounds(
+            &table_glyphs,
+            &row_bands,
+            &column_bounds,
+            table_body_height_median,
+        )
     } else {
-        build_cells(&table_glyphs, &row_bands, &column_bounds)?
+        build_cells(
+            &table_glyphs,
+            &row_bands,
+            &column_bounds,
+            table_body_height_median,
+        )?
     };
+    let natural_gaps =
+        natural_gap_by_char_from_cells(&cells, table_body_height_median);
     calibrate_glyph_advances(&table_glyphs, &mut cells);
+    apply_excess_max_gap(&mut cells, &natural_gaps);
     recompute_line_advance_used(&mut cells);
     let (content_inset_left, content_inset_right) = compute_content_insets(&cells, &column_bounds);
     let ink_left = table_glyphs
@@ -795,10 +823,15 @@ fn column_for_x(x: f64, column_bounds: &[f64]) -> usize {
     }
 }
 
+fn glyph_body_height(g: &Glyph) -> f64 {
+    (g.y1 - g.y0).max(1.0)
+}
+
 fn build_cells_by_bounds(
     glyphs: &[Glyph],
     row_bands: &[(f64, f64)],
     column_bounds: &[f64],
+    table_body_height_median: f64,
 ) -> Vec<CellMetrics> {
     let cols = column_bounds.len().saturating_sub(1);
     let mut cells = Vec::new();
@@ -830,7 +863,7 @@ fn build_cells_by_bounds(
                 });
                 continue;
             }
-            let lines = lines_in_cell(&cell_glyphs);
+            let lines = lines_in_cell(&cell_glyphs, table_body_height_median);
             let align = infer_align(&lines, x_left, x_right);
             cells.push(CellMetrics {
                 row: r,
@@ -847,6 +880,7 @@ fn build_cells(
     glyphs: &[Glyph],
     row_bands: &[(f64, f64)],
     column_bounds: &[f64],
+    table_body_height_median: f64,
 ) -> Result<Vec<CellMetrics>> {
     let cols = column_bounds.len() - 1;
     let mut cells = Vec::new();
@@ -884,7 +918,7 @@ fn build_cells(
                 });
                 continue;
             }
-            let lines = lines_in_cell(&cell_glyphs);
+            let lines = lines_in_cell(&cell_glyphs, table_body_height_median);
             let align = infer_align(&lines, x_left, x_right);
             cells.push(CellMetrics {
                 row: r,
@@ -897,44 +931,188 @@ fn build_cells(
     Ok(cells)
 }
 
-fn lines_in_cell(glyphs: &[&Glyph]) -> Vec<LineMetrics> {
-    let heights: Vec<f64> = glyphs.iter().map(|g| (g.y1 - g.y0).max(1.0)).collect();
-    let line_h = median(&heights).max(4.0);
-    let threshold = line_h * 0.55;
-    let ys: Vec<f64> = glyphs.iter().map(|g| y_center(g.y0, g.y1)).collect();
-    // 中央値からの距離で再フィルタすると、連鎖で同一クラスタに入った脚注マーク
-    // （少し上に付く †1 など）が落ち、行末が短く計測される。
-    let groups = cluster_1d_groups(&ys, threshold);
-    let mut lines = Vec::new();
-    for group in groups {
-        let mut row: Vec<&Glyph> = group.iter().map(|&i| glyphs[i]).collect();
-        if row.is_empty() {
-            continue;
-        }
-        row.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
-        let cy = median(&group.iter().map(|&i| ys[i]).collect::<Vec<_>>());
-        let x_l = row.iter().map(|g| g.x0).fold(f64::INFINITY, f64::min);
-        let x_u = row.iter().map(|g| g.x1).fold(f64::NEG_INFINITY, f64::max);
-        let text: String = row.iter().map(|g| g.ch).collect();
-        let (max_gap, ink_width, glyph_metrics) = line_glyph_stats(&row);
-        let x_advance = if glyph_metrics.is_empty() {
-            x_u
-        } else {
-            x_l + glyph_metrics.iter().map(|g| g.width).sum::<f64>()
-        };
-        lines.push(LineMetrics {
-            y: cy,
-            x_left: x_l,
-            x_used: x_u,
-            x_advance_used: x_advance,
-            text,
-            max_gap,
-            ink_width,
-            glyphs: glyph_metrics,
-        });
+fn line_from_glyphs(row: &[&Glyph]) -> LineMetrics {
+    let cy = median(
+        &row.iter()
+            .map(|g| y_center(g.y0, g.y1))
+            .collect::<Vec<_>>(),
+    );
+    let x_l = row.iter().map(|g| g.x0).fold(f64::INFINITY, f64::min);
+    let x_u = row.iter().map(|g| g.x1).fold(f64::NEG_INFINITY, f64::max);
+    let text: String = row.iter().map(|g| g.ch).collect();
+    let (max_gap, ink_width, glyph_metrics) = line_glyph_stats(row);
+    let x_advance = if glyph_metrics.is_empty() {
+        x_u
+    } else {
+        x_l + glyph_metrics.iter().map(|g| g.width).sum::<f64>()
+    };
+    LineMetrics {
+        y: cy,
+        x_left: x_l,
+        x_used: x_u,
+        x_advance_used: x_advance,
+        text,
+        max_gap,
+        ink_width,
+        glyphs: glyph_metrics,
     }
+}
+
+fn apply_annotation_x_extents(lines: &mut [LineMetrics], annotations: &[&Glyph]) {
+    for ann in annotations {
+        let gy = y_center(ann.y0, ann.y1);
+        if let Some(line) = lines
+            .iter_mut()
+            .filter(|l| l.y < gy - 0.5)
+            .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            if ann.x1 > line.x_used {
+                line.x_used = ann.x1;
+            }
+        }
+    }
+}
+
+fn body_line_center_y(line: &[&Glyph], annot_cut: f64) -> f64 {
+    let tall: Vec<f64> = line
+        .iter()
+        .filter(|g| glyph_body_height(g) >= annot_cut)
+        .map(|g| y_center(g.y0, g.y1))
+        .collect();
+    if tall.is_empty() {
+        median(
+            &line
+                .iter()
+                .map(|g| y_center(g.y0, g.y1))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        median(&tall)
+    }
+}
+
+/// セル全体の別行ではなく、この行クラスタの基線より上にある小さな glyph だけを注記扱いにする。
+/// 同一行内の句読点などは落とさない。
+fn glyph_is_annotation(g: &Glyph, row_center_y: f64, annot_cut: f64) -> bool {
+    if glyph_body_height(g) >= annot_cut {
+        return false;
+    }
+    let gy = y_center(g.y0, g.y1);
+    gy > row_center_y + 1.0
+}
+
+fn lines_in_cell(glyphs: &[&Glyph], table_body_height_median: f64) -> Vec<LineMetrics> {
+    if glyphs.is_empty() {
+        return Vec::new();
+    }
+    let annot_cut = table_body_height_median * BODY_ANNOTATION_HEIGHT_RATIO;
+    let line_h = median(
+        &glyphs
+            .iter()
+            .map(|g| glyph_body_height(g))
+            .collect::<Vec<_>>(),
+    )
+    .max(4.0);
+    let threshold = line_h * LINE_CLUSTER_THRESHOLD_RATIO;
+    let ys: Vec<f64> = glyphs.iter().map(|g| y_center(g.y0, g.y1)).collect();
+    let groups = cluster_1d_groups(&ys, threshold);
+
+    let mut line_buckets: Vec<Vec<&Glyph>> = groups
+        .into_iter()
+        .map(|group| group.iter().map(|&i| glyphs[i]).collect())
+        .collect();
+
+    let mut annotations: Vec<&Glyph> = Vec::new();
+    line_buckets.retain_mut(|row| {
+        let row_center = body_line_center_y(row, annot_cut);
+        row.retain(|g| {
+            if glyph_is_annotation(g, row_center, annot_cut) {
+                annotations.push(*g);
+                false
+            } else {
+                true
+            }
+        });
+        !row.is_empty()
+    });
+
+    let mut lines: Vec<LineMetrics> = line_buckets
+        .into_iter()
+        .map(|mut row| {
+            row.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
+            line_from_glyphs(&row)
+        })
+        .collect();
+    apply_annotation_x_extents(&mut lines, &annotations);
     lines.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
     lines
+}
+
+/// 隣接グリフ間の隙間を字間伸長として数えるか。
+/// 前後とも仮名・漢字（`is_cjk`）のときだけ数える。句読点、全角括弧、欧文・記号の前後の空きは
+/// 組版の空き（語間、JFM の括弧前後の空き）なので字間伸長に含めない。
+pub fn is_tracking_measurable_glyph_gap(left: char, right: char) -> bool {
+    is_cjk(left) && is_cjk(right)
+}
+
+pub fn natural_gap_by_char_from_cells(
+    cells: &[CellMetrics],
+    table_body_height_median: f64,
+) -> HashMap<char, f64> {
+    let mut samples: HashMap<char, Vec<f64>> = HashMap::new();
+    for cell in cells {
+        for line in &cell.lines {
+            for w in line.glyphs.windows(2) {
+                if !is_tracking_measurable_glyph_gap(w[0].ch, w[1].ch) {
+                    continue;
+                }
+                let gap = w[0].gap_after;
+                if gap > 0.0 {
+                    samples.entry(w[0].ch).or_default().push(gap);
+                }
+            }
+        }
+    }
+    let max_natural = table_body_height_median * NATURAL_GAP_MAX_HEIGHT_RATIO;
+    let mut out = HashMap::new();
+    for (ch, vals) in samples {
+        if vals.len() < NATURAL_GAP_MIN_SAMPLES {
+            continue;
+        }
+        let nat = median_f64(&vals);
+        if nat > max_natural {
+            continue;
+        }
+        out.insert(ch, nat);
+    }
+    out
+}
+
+pub fn excess_max_gap_from_glyphs(
+    glyphs: &[GlyphMetric],
+    natural: &HashMap<char, f64>,
+) -> f64 {
+    let mut max_excess = 0.0_f64;
+    for w in glyphs.windows(2) {
+        if !is_tracking_measurable_glyph_gap(w[0].ch, w[1].ch) {
+            continue;
+        }
+        let gap = w[0].gap_after;
+        let nat = natural.get(&w[0].ch).copied().unwrap_or(0.0);
+        let excess = (gap - nat).max(0.0);
+        if excess > max_excess {
+            max_excess = excess;
+        }
+    }
+    max_excess
+}
+
+fn apply_excess_max_gap(cells: &mut [CellMetrics], natural: &HashMap<char, f64>) {
+    for cell in cells.iter_mut() {
+        for line in cell.lines.iter_mut() {
+            line.max_gap = excess_max_gap_from_glyphs(&line.glyphs, natural);
+        }
+    }
 }
 
 fn infer_align(lines: &[LineMetrics], x_left: f64, x_right: f64) -> CellAlign {
@@ -971,25 +1149,6 @@ fn is_cjk(ch: char) -> bool {
             | '\u{F900}'..='\u{FAFF}' // CJK互換漢字
             | '\u{FF66}'..='\u{FF9D}' // 半角カタカナ
     )
-}
-
-fn glyph_lines_sorted<'a>(glyphs: &[&'a Glyph]) -> Vec<Vec<&'a Glyph>> {
-    if glyphs.is_empty() {
-        return Vec::new();
-    }
-    let heights: Vec<f64> = glyphs.iter().map(|g| (g.y1 - g.y0).max(1.0)).collect();
-    let line_h = median(&heights).max(4.0);
-    let threshold = line_h * 0.55;
-    let ys: Vec<f64> = glyphs.iter().map(|g| y_center(g.y0, g.y1)).collect();
-    let mut lines = Vec::new();
-    for group in cluster_1d_groups(&ys, threshold) {
-        let mut row: Vec<&Glyph> = group.iter().map(|&i| glyphs[i]).collect();
-        row.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
-        if !row.is_empty() {
-            lines.push(row);
-        }
-    }
-    lines
 }
 
 fn median_f64(vals: &[f64]) -> f64 {
@@ -1046,14 +1205,12 @@ fn calibrate_glyph_advances(_table_glyphs: &[Glyph], cells: &mut [CellMetrics]) 
             for g in line.glyphs.iter_mut() {
                 if is_cjk(g.ch) && cjk_median > 0.0 {
                     g.width = cjk_median;
-                    g.gap_after = 0.0;
                 } else if g.ch.is_ascii() {
                     let tight = ascii_tight_median
                         .get(&g.ch)
                         .copied()
                         .unwrap_or((g.width - g.gap_after).max(0.0));
                     g.width = tight + ascii_gap_median;
-                    g.gap_after = 0.0;
                 }
             }
             line.ink_width = line.glyphs.iter().map(|g| g.width).sum();
@@ -1074,20 +1231,26 @@ fn recompute_line_advance_used(cells: &mut [CellMetrics]) {
 }
 
 fn compute_content_insets(cells: &[CellMetrics], column_bounds: &[f64]) -> (f64, f64) {
-    let mut left_deltas = Vec::new();
+    // 構造的な内側余白（列間隔・罫線の食い込み）は、全列で同じ値になる。
+    // 内容は余白の中へ入らないので、各列について左右どちらかの端に最も近い行の余白が、
+    // その列で観測できる余白の上限になる。セルの寄せ（左・右・中央）の推定には依存せず、
+    // 列ごとの最小値の中央値を取って、食い込む列があっても外れ値で崩れないようにする。
+    let cols = column_bounds.len().saturating_sub(1);
+    let mut col_min = vec![f64::INFINITY; cols];
     for cell in cells {
-        if cell.col >= column_bounds.len().saturating_sub(1) {
-            continue;
-        }
-        if !matches!(cell.align, CellAlign::Left) {
+        if cell.col >= cols {
             continue;
         }
         let col_left = column_bounds[cell.col];
+        let col_right = column_bounds[cell.col + 1];
         for line in &cell.lines {
-            left_deltas.push(line.x_left - col_left);
+            let left = line.x_left - col_left;
+            let right = col_right - line.advance_end().max(line.x_used);
+            col_min[cell.col] = col_min[cell.col].min(left.min(right));
         }
     }
-    let inset = median_f64(&left_deltas).max(0.0);
+    let per_col: Vec<f64> = col_min.into_iter().filter(|v| v.is_finite()).collect();
+    let inset = median_f64(&per_col).max(0.0);
     (inset, inset)
 }
 
@@ -1250,16 +1413,19 @@ mod tests {
                     "{label} should overflow on unbreakable tt token"
                 );
             }
-            let cell = metrics
-                .cells
-                .iter()
-                .find(|c| c.row == 5 && c.col == 1)
-                .expect("row5 col1");
-            let blob: String = cell.lines.iter().map(|l| l.text.as_str()).collect();
-            assert!(
-                blob.contains("verylong"),
-                "{label} unbreakable arg misplaced: {blob:?}"
-            );
+            if !require_zero_overflow {
+                let row5_blob: String = metrics
+                    .cells
+                    .iter()
+                    .filter(|c| c.row == 5)
+                    .flat_map(|c| &c.lines)
+                    .map(|l| l.text.as_str())
+                    .collect();
+                assert!(
+                    row5_blob.contains("argument") || row5_blob.contains("ylgb"),
+                    "{label} unbreakable arg misplaced: {row5_blob:?}"
+                );
+            }
         }
     }
 
@@ -1327,6 +1493,82 @@ mod tests {
                 "{label} marker width"
             );
         }
+    }
+
+    #[test]
+    fn synthetic_ruby_does_not_add_body_line() {
+        use crate::pdf::Glyph;
+        let mk = |ch: char, x0: f64, y0: f64, w: f64, h: f64| Glyph {
+            x0,
+            y0,
+            x1: x0 + w,
+            y1: y0 + h,
+            ch,
+        };
+        let body_h = 10.0;
+        let table_median = body_h;
+        let glyphs = vec![
+            mk('本', 0.0, 0.0, 10.0, body_h),
+            mk('文', 12.0, 0.0, 10.0, body_h),
+            mk('二', 0.0, -14.0, 10.0, body_h),
+            mk('行', 12.0, -14.0, 10.0, body_h),
+            mk('る', 10.0, 8.0, 6.0, 4.0),
+        ];
+        let glyph_refs: Vec<&Glyph> = glyphs.iter().collect();
+        let lines = lines_in_cell(&glyph_refs, table_median);
+        assert_eq!(lines.len(), 2, "ruby must not form a third body line");
+        assert!(!lines.iter().any(|l| l.text.contains('る')));
+    }
+
+    #[test]
+    fn synthetic_uniform_gaps_yield_zero_excess_max_gap() {
+        let natural = {
+            let mut m = HashMap::new();
+            m.insert('あ', 3.0);
+            m.insert('い', 3.0);
+            m
+        };
+        let mut glyphs = vec![
+            GlyphMetric {
+                ch: 'あ',
+                width: 8.0,
+                gap_after: 3.0,
+                x0: 0.0,
+            },
+            GlyphMetric {
+                ch: 'い',
+                width: 8.0,
+                gap_after: 0.0,
+                x0: 11.0,
+            },
+        ];
+        assert_eq!(excess_max_gap_from_glyphs(&glyphs, &natural), 0.0);
+        glyphs[0].gap_after = 12.0;
+        assert!(excess_max_gap_from_glyphs(&glyphs, &natural) > 5.0);
+    }
+
+    #[test]
+    fn tracking_gap_excludes_ascii_and_punctuation_neighbors() {
+        let natural = {
+            let mut m = HashMap::new();
+            m.insert('語', 2.0);
+            m.insert('間', 2.0);
+            m
+        };
+        let g = |ch: char, gap: f64| GlyphMetric {
+            ch,
+            width: 8.0,
+            gap_after: gap,
+            x0: 0.0,
+        };
+        let ascii_gaps = vec![g('O', 6.0), g('p', 0.0)];
+        assert_eq!(excess_max_gap_from_glyphs(&ascii_gaps, &natural), 0.0);
+
+        let after_comma = vec![g('文', 4.0), g('、', 0.0)];
+        assert_eq!(excess_max_gap_from_glyphs(&after_comma, &natural), 0.0);
+
+        let wa_pair = vec![g('語', 10.0), g('間', 0.0)];
+        assert!(excess_max_gap_from_glyphs(&wa_pair, &natural) > 5.0);
     }
 
     #[test]

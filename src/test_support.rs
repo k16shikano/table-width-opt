@@ -54,7 +54,7 @@ pub fn compile_fixture_work(name: &str, work_name: &str, colspec: &str) -> PathB
     fs::create_dir_all(&work).expect("mkdir fixture work");
     let pdf = work.join("out.pdf");
     if needs_recompile(&table_path, &pdf) {
-        compile_table_body_quiet(&preamble(), &body, colspec, &pdf, None, true)
+        compile_table_body_quiet(&preamble(), &body, colspec, &pdf, None, true, true)
             .unwrap_or_else(|e| panic!("compile {name}/{work_name} colspec={colspec}: {e:#}"));
     }
     pdf

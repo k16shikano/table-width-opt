@@ -23,7 +23,7 @@ pub fn compile_table_body(
     out_pdf: &Path,
     texinputs: Option<&Path>,
 ) -> Result<()> {
-    compile_table_body_quiet(preamble, table_body, colspec, out_pdf, texinputs, false)
+    compile_table_body_quiet(preamble, table_body, colspec, out_pdf, texinputs, false, false)
 }
 
 pub fn compile_table_body_quiet(
@@ -33,9 +33,12 @@ pub fn compile_table_body_quiet(
     out_pdf: &Path,
     texinputs: Option<&Path>,
     quiet: bool,
+    force_left_body: bool,
 ) -> Result<()> {
-    let table_body = strip_captions_for_measure(table_body)?;
-    let table_body = force_left_cell_alignment(&table_body);
+    let mut table_body = strip_captions_for_measure(table_body)?;
+    if force_left_body {
+        table_body = force_left_cell_alignment(&table_body);
+    }
     let table_body = inject_colspec(&table_body, colspec)?;
 
     let work = out_pdf
@@ -63,6 +66,33 @@ pub fn compile_table_body_quiet(
     if pdf != out_pdf {
         fs::copy(&pdf, out_pdf).with_context(|| format!("write {}", out_pdf.display()))?;
     }
+    Ok(())
+}
+
+pub fn compile_final_pdf(
+    preamble: &Path,
+    table_body: &str,
+    colspec: &str,
+    work: &Path,
+    out_pdf: &Path,
+    texinputs: Option<&Path>,
+) -> Result<()> {
+    let table_body = inject_colspec(table_body, colspec)?;
+
+    fs::create_dir_all(work)?;
+
+    let tex_path = work.join("_table_width_opt.tex");
+    let preamble_in_work = work.join("_preamble.tex");
+    fs::copy(preamble, &preamble_in_work)?;
+    fs::write(
+        &tex_path,
+        wrap_document("_preamble.tex", false, &table_body),
+    )?;
+
+    run_uplatex_dvipdfmx(work, "_table_width_opt", texinputs, false)?;
+
+    let pdf = work.join("_table_width_opt.pdf");
+    fs::copy(&pdf, out_pdf).with_context(|| format!("write {}", out_pdf.display()))?;
     Ok(())
 }
 
@@ -271,6 +301,13 @@ fn aux_has_citation(work: &Path, jobname: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn aux_has_bibdata(work: &Path, jobname: &str) -> bool {
+    let aux = work.join(format!("{jobname}.aux"));
+    fs::read_to_string(aux)
+        .map(|t| t.contains("\\bibdata"))
+        .unwrap_or(false)
+}
+
 fn run_upbibtex(work: &Path, jobname: &str, quiet: bool) -> Result<()> {
     let mut cmd = Command::new("upbibtex");
     cmd.arg(jobname).current_dir(work);
@@ -285,12 +322,54 @@ fn run_upbibtex(work: &Path, jobname: &str, quiet: bool) -> Result<()> {
     Ok(())
 }
 
+fn remove_stale_auxiliary_files(work: &Path, jobname: &str) {
+    for ext in ["aux", "dvi", "log", "pdf", "bbl", "blg"] {
+        let path = work.join(format!("{jobname}.{ext}"));
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn log_needs_rerun(log_path: &Path) -> bool {
+    fs::read_to_string(log_path)
+        .map(|text| {
+            text.contains("Table widths have changed")
+        })
+        .unwrap_or(false)
+}
+
+fn uplatex_converge(
+    work: &Path,
+    tex_name: &str,
+    log_path: &Path,
+    dvi: &Path,
+    texinputs: Option<&Path>,
+    quiet: bool,
+) -> Result<()> {
+    for _ in 0..4 {
+        if !log_needs_rerun(log_path) {
+            break;
+        }
+        let status = run_uplatex(work, tex_name, texinputs, quiet)?;
+        if !status.success() && !dvi.exists() {
+            anyhow::bail!("uplatex failed on longtable rerun (see {})", log_path.display());
+        }
+    }
+    Ok(())
+}
+
+fn uses_lnbook_preamble(work: &Path) -> bool {
+    fs::read_to_string(work.join("_preamble.tex"))
+        .map(|t| t.contains("lnbook"))
+        .unwrap_or(false)
+}
+
 fn run_uplatex_dvipdfmx(
     work: &Path,
     jobname: &str,
     texinputs: Option<&Path>,
     quiet: bool,
 ) -> Result<()> {
+    remove_stale_auxiliary_files(work, jobname);
     let tex_name = format!("{jobname}.tex");
     let log_path = work.join(format!("{jobname}.log"));
     let dvi = work.join(format!("{jobname}.dvi"));
@@ -298,7 +377,7 @@ fn run_uplatex_dvipdfmx(
     if !status.success() && !dvi.exists() {
         anyhow::bail!("uplatex failed (see {})", log_path.display());
     }
-    if aux_has_citation(work, jobname) {
+    if aux_has_citation(work, jobname) && aux_has_bibdata(work, jobname) {
         run_upbibtex(work, jobname, quiet)?;
         let status = run_uplatex(work, &tex_name, texinputs, quiet)?;
         if !status.success() && !dvi.exists() {
@@ -309,11 +388,15 @@ fn run_uplatex_dvipdfmx(
             anyhow::bail!("uplatex failed on cite pass (see {})", log_path.display());
         }
     }
+    uplatex_converge(work, &tex_name, &log_path, &dvi, texinputs, quiet)?;
     if !dvi.exists() {
         anyhow::bail!("uplatex produced no DVI (see {})", log_path.display());
     }
     let pdf = work.join(format!("{jobname}.pdf"));
     let mut dvipdfmx = Command::new("dvipdfmx");
+    if uses_lnbook_preamble(work) {
+        dvipdfmx.args(["-x", "0mm", "-y", "0mm"]);
+    }
     dvipdfmx.args([
         "-f",
         "lnbook",
@@ -330,6 +413,8 @@ fn run_uplatex_dvipdfmx(
         if fonts.is_dir() {
             let existing = std::env::var("TEXFONTS").unwrap_or_default();
             dvipdfmx.env("TEXFONTS", format!("{}//:{}", fonts.display(), existing));
+            let existing_maps = std::env::var("TEXFONTMAPS").unwrap_or_default();
+            dvipdfmx.env("TEXFONTMAPS", format!("{}//:{}", fonts.display(), existing_maps));
         }
     }
     if quiet {
@@ -346,7 +431,11 @@ fn run_uplatex_dvipdfmx(
 
 #[cfg(test)]
 mod tests {
-    use super::{force_left_cell_alignment, strip_captions_for_measure};
+    use super::{
+        aux_has_bibdata, aux_has_citation, force_left_cell_alignment, strip_captions_for_measure,
+    };
+    use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn minipage_centering_becomes_raggedright() {
@@ -364,5 +453,37 @@ mod tests {
         assert!(!out.contains("Balanced Interleaving"), "{out}");
         assert!(out.contains("順位"), "{out}");
         assert!(out.contains("\\toprule"), "{out}");
+    }
+
+    fn aux_test_work(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "table-width-opt-aux-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn aux_has_citation_without_bibdata() {
+        let work = aux_test_work("citation");
+        fs::write(work.join("job.aux"), "\\citation{foo}").unwrap();
+        assert!(aux_has_citation(&work, "job"));
+        assert!(!aux_has_bibdata(&work, "job"));
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn aux_has_bibdata_when_present() {
+        let work = aux_test_work("bibdata");
+        fs::write(
+            work.join("job.aux"),
+            "\\citation{foo}\\bibdata{refs.bib}",
+        )
+        .unwrap();
+        assert!(aux_has_citation(&work, "job"));
+        assert!(aux_has_bibdata(&work, "job"));
+        let _ = fs::remove_dir_all(&work);
     }
 }

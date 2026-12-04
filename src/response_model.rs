@@ -200,17 +200,22 @@ mod tests {
             }],
             10.0,
         );
-        let w_u = objective::pc_to_units(5.0);
+        let required_pc = crate::allocate::declared_pc_for_content_pt(
+            10.0,
+            0.0,
+            sample_layout.width_pt,
+        );
+        let thr = objective::req_pc_to_units(required_pc);
         let active = entries
             .iter()
-            .filter(|e| e.threshold_units <= w_u)
+            .filter(|e| e.threshold_units <= thr)
             .last()
             .unwrap();
         assert_eq!(active.layout.n_lines, 2);
         assert_eq!(active.layout.line_chars, sample_layout.line_chars);
         assert!(entries
             .iter()
-            .any(|entry| entry.threshold_units == objective::req_pc_to_units(4.0)));
+            .any(|e| e.threshold_units == thr && e.layout.n_lines == 2));
     }
 
     #[test]

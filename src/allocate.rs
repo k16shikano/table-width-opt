@@ -1,9 +1,14 @@
 use crate::cell_break::column_lower_bounds_pc;
 use crate::colspec::{ColSpec, DEFAULT_INNER_WIDTH_PC};
 use crate::objective::FIT_MARGIN_PT;
-use crate::types::{TableMetrics, TableReport};
-use anyhow::{bail, Result};
+use crate::types::{PenaltyWeights, TableMetrics, TableReport};
+use anyhow::{bail, Context, Result};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::path::Path;
+
+/// 不要改行幅の二分探索で compile する上限回数（列あたり）。
+const WRAP_WIDTH_PROBE_MAX_STEPS: usize = 6;
 
 #[derive(Debug, Clone)]
 pub struct AllocateConfig {
@@ -111,6 +116,38 @@ pub fn generate_candidates(
                 distribute_at_target(&plan.lower_bounds_pc, plan.w_max_pc, metrics, report, mode)
             {
                 push_candidate(&mut out, &mut seen, n, config.w_min_pc, plan.w_in_pc, w);
+            }
+        }
+    }
+
+    if let Some(wrap_lower) =
+        lower_bounds_for_unnecessary_wrap(&plan, metrics, report, config, &w0)
+    {
+        let sum_wrap: f64 = wrap_lower.iter().sum();
+        if sum_wrap <= plan.w_max_pc + 1e-6 {
+            let mut targets = vec![sum_wrap.max(plan.w_in_pc)];
+            if plan.w_target_pc > sum_wrap + 0.05 {
+                targets.push(plan.w_target_pc);
+            }
+            if plan.w_max_pc > plan.w_target_pc + 0.05 && plan.w_max_pc > sum_wrap + 0.05 {
+                targets.push(plan.w_max_pc);
+            }
+            for target_pc in targets {
+                if sum_wrap > target_pc + 1e-6 {
+                    continue;
+                }
+                for mode in [
+                    DistributionMode::LowerBound,
+                    DistributionMode::InkShare,
+                    DistributionMode::IssueWeighted,
+                    DistributionMode::Combined,
+                ] {
+                    if let Ok(w) =
+                        distribute_at_target(&wrap_lower, target_pc, metrics, report, mode)
+                    {
+                        push_candidate(&mut out, &mut seen, n, config.w_min_pc, plan.w_in_pc, w);
+                    }
+                }
             }
         }
     }
@@ -264,8 +301,56 @@ pub fn build_plan(
         *lb = lb.max(config.w_min_pc);
     }
     lower = bump_lower_for_overflow(&lower, report, pt_per_pc);
+    for col_idx in 0..lower.len() {
+        for cell in metrics.cells.iter().filter(|c| c.col == col_idx) {
+            if !unnecessary_wrap_cell(cell, metrics) {
+                continue;
+            }
+            let floor_pc = unnecessary_wrap_declared_pc_floor(
+                cell,
+                metrics,
+                &widths0,
+                content_aff.scale,
+                &content_aff.offsets,
+            );
+            if floor_pc > lower[col_idx] + 1e-9 {
+                lower[col_idx] = floor_pc.max(config.w_min_pc);
+            }
+        }
+    }
+    soften_fit_floors_to_page(&mut lower, metrics, config.w_min_pc, w_max_pc);
+    let mut sum_lower: f64 = lower.iter().sum();
+    if sum_lower > w_max_pc + 1e-6 {
+        let excess = sum_lower - w_max_pc;
+        let compressible: f64 = lower
+            .iter()
+            .map(|&lb| (lb - config.w_min_pc).max(0.0))
+            .sum();
+        if compressible > 1e-6 {
+            for lb in &mut lower {
+                let room = (*lb - config.w_min_pc).max(0.0);
+                *lb -= excess * (room / compressible);
+            }
+            sum_lower = lower.iter().sum();
+        }
+    }
+    // Z3 の sum(w) には w_max 未満の余裕を残す（数値誤差で飽和しないよう）。
+    let target = (w_max_pc - 0.05).max(config.w_min_pc * lower.len() as f64);
+    if sum_lower > target + 1e-6 {
+        let excess = sum_lower - target;
+        let compressible: f64 = lower
+            .iter()
+            .map(|&lb| (lb - config.w_min_pc).max(0.0))
+            .sum();
+        if compressible > 1e-6 {
+            for lb in &mut lower {
+                let room = (*lb - config.w_min_pc).max(0.0);
+                *lb -= excess * (room / compressible);
+            }
+            sum_lower = lower.iter().sum();
+        }
+    }
 
-    let sum_lower: f64 = lower.iter().sum();
     let infeasible = sum_lower > w_max_pc + 1e-6;
     let w_target_pc = w_in_pc;
 
@@ -357,6 +442,9 @@ pub fn should_expand_table_width(report: &TableReport, metrics: &TableMetrics) -
 }
 
 pub fn unnecessary_wrap_cell(cell: &crate::types::CellMetrics, metrics: &TableMetrics) -> bool {
+    if crate::cell_break::is_vertical_symbol_stack(cell) {
+        return false;
+    }
     if cell.lines.len() <= 1 {
         return false;
     }
@@ -367,6 +455,440 @@ pub fn unnecessary_wrap_cell(cell: &crate::types::CellMetrics, metrics: &TableMe
     let col_w = metrics.column_bounds[col + 1] - metrics.column_bounds[col];
     let intrinsic: f64 = cell.lines.iter().map(line_ink).sum();
     intrinsic <= col_w * 0.98
+}
+
+/// 列幅を足せば避けられる折り返し。列に収まるのに割れたセルに加え、
+/// 括弧が開いたまま割れて式が途中で切れたセルを含む。
+/// 後者は 1 行にするのに必要な幅が列に収まらないことがあるので、候補生成側で到達可能性を確かめる。
+fn avoidable_wrap_cell(cell: &crate::types::CellMetrics, metrics: &TableMetrics) -> bool {
+    unnecessary_wrap_cell(cell, metrics)
+        || crate::cell_break::cell_split_expression_breaks(cell, metrics) > 0
+}
+
+/// 不要折り返しセルを 1 行に収める宣言幅の下限。現行下限を上回る列があるときだけ `Some`。
+fn unnecessary_wrap_declared_pc_floor(
+    cell: &crate::types::CellMetrics,
+    metrics: &TableMetrics,
+    widths_pc: &[f64],
+    _content_scale: f64,
+    _content_offset_pt: &[f64],
+) -> f64 {
+    let col = cell.col;
+    if col >= widths_pc.len() {
+        return 0.0;
+    }
+    let content_pt = crate::cell_break::cell_joined_single_line_content_pt(cell);
+    let aff = estimate_column_affine(metrics, widths_pc);
+    let off = aff.overheads.get(col).copied().unwrap_or(0.0);
+    let inset2 = metrics.content_inset_left.max(0.0) + metrics.content_inset_right.max(0.0);
+    let need_inner = content_pt + FIT_MARGIN_PT;
+    let span_pt = need_inner + inset2;
+    let raw_pc = if aff.scale > 1e-9 {
+        ((span_pt - off) / aff.scale).max(0.0)
+    } else {
+        0.0
+    };
+    crate::objective::units_to_pc(crate::objective::req_pc_to_units(raw_pc))
+}
+
+/// 実組版で不要改行を解消する幅を求めるときの compile 文脈。
+pub struct UnnecessaryWrapProbe<'a> {
+    pub preamble: &'a Path,
+    pub table_body: &'a str,
+    pub texinputs: Option<&'a Path>,
+    pub expected_columns: usize,
+    pub weights: &'a PenaltyWeights,
+    pub quiet: bool,
+    pub work_dir: &'a Path,
+    pub colspec: ColSpec,
+    probe_compiles: Cell<usize>,
+}
+
+impl<'a> UnnecessaryWrapProbe<'a> {
+    pub fn new(
+        preamble: &'a Path,
+        table_body: &'a str,
+        texinputs: Option<&'a Path>,
+        expected_columns: usize,
+        weights: &'a PenaltyWeights,
+        quiet: bool,
+        work_dir: &'a Path,
+        colspec: ColSpec,
+    ) -> Self {
+        Self {
+            preamble,
+            table_body,
+            texinputs,
+            expected_columns,
+            weights,
+            quiet,
+            work_dir,
+            colspec,
+            probe_compiles: Cell::new(0),
+        }
+    }
+
+    pub fn probe_compiles(&self) -> usize {
+        self.probe_compiles.get()
+    }
+}
+
+fn snap_declared_pc(pc: f64) -> f64 {
+    crate::objective::units_to_pc(crate::objective::req_pc_to_units(pc.max(0.0)))
+}
+
+fn column_baseline_wrap_cleared(
+    probed: &TableMetrics,
+    baseline: &TableMetrics,
+    col: usize,
+) -> bool {
+    for cell in baseline.cells.iter().filter(|c| c.col == col) {
+        if !avoidable_wrap_cell(cell, baseline) {
+            continue;
+        }
+        let Some(new_c) = probed
+            .cells
+            .iter()
+            .find(|c| c.row == cell.row && c.col == col)
+        else {
+            return false;
+        };
+        if new_c.lines.len() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn probe_colspec_metrics(
+    probe: &UnnecessaryWrapProbe<'_>,
+    widths_pc: &[f64],
+    tag: &str,
+) -> Result<TableMetrics> {
+    let mut cs = probe.colspec.clone();
+    cs.set_width_values(widths_pc)?;
+    cs.force_left_align();
+    let formatted = cs.format();
+    let pdf = probe.work_dir.join(format!("_wrap_bin_{tag}.pdf"));
+    crate::compile::compile_table_body_quiet(
+        probe.preamble,
+        probe.table_body,
+        &formatted,
+        &pdf,
+        probe.texinputs,
+        probe.quiet,
+        true,
+    )?;
+    probe.probe_compiles.set(probe.probe_compiles.get() + 1);
+    let metrics = crate::observe::observe_pdf(&pdf, 0, Some(0), Some(probe.expected_columns))?
+        .into_iter()
+        .next()
+        .context("no table on page 0")?;
+    Ok(metrics)
+}
+
+fn probe_lower_for_col(
+    plan: &AllocatePlan,
+    config: &AllocateConfig,
+    col: usize,
+    w_col: f64,
+) -> Option<Vec<f64>> {
+    if col >= plan.lower_bounds_pc.len() {
+        return None;
+    }
+    let w_col = snap_declared_pc(w_col.max(config.w_min_pc));
+    let mut lower: Vec<f64> = plan.lower_bounds_pc.clone();
+    lower[col] = w_col.max(lower[col]);
+    let mut sum_lower: f64 = lower.iter().sum();
+    if sum_lower > plan.w_max_pc + 1e-6 {
+        let excess = sum_lower - plan.w_max_pc;
+        let compressible: f64 = lower
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != col)
+            .map(|(_, v)| (v - config.w_min_pc).max(0.0))
+            .sum();
+        if compressible <= 1e-6 {
+            return None;
+        }
+        for j in 0..lower.len() {
+            if j == col {
+                continue;
+            }
+            let room = (lower[j] - config.w_min_pc).max(0.0);
+            lower[j] -= excess * (room / compressible);
+        }
+        lower[col] = w_col;
+        sum_lower = lower.iter().sum();
+    }
+    if sum_lower > plan.w_max_pc + 1e-6 {
+        return None;
+    }
+    Some(lower)
+}
+
+fn probe_target_sum_pc(plan: &AllocatePlan, lower: &[f64]) -> f64 {
+    let sum_lower: f64 = lower.iter().sum();
+    sum_lower.min(plan.w_max_pc)
+}
+
+fn col_width_clears_unnecessary_wrap(
+    probe: &UnnecessaryWrapProbe<'_>,
+    plan: &AllocatePlan,
+    metrics: &TableMetrics,
+    report: &TableReport,
+    config: &AllocateConfig,
+    widths_pc: &[f64],
+    col: usize,
+    w_col: f64,
+    tag: &str,
+) -> Option<bool> {
+    let lower = match probe_lower_for_col(plan, config, col, w_col) {
+        Some(l) => l,
+        None => return Some(false),
+    };
+    let target = probe_target_sum_pc(plan, &lower);
+    let sum_lower: f64 = lower.iter().sum();
+    if sum_lower - 1e-6 > target {
+        return Some(false);
+    }
+    let base = if widths_pc.len() == lower.len() {
+        widths_pc.to_vec()
+    } else {
+        lower.clone()
+    };
+    let w = match distribute_at_target(
+        &lower,
+        target,
+        metrics,
+        report,
+        DistributionMode::PreserveRatio { base },
+    ) {
+        Ok(w) => w,
+        Err(_) => return Some(false),
+    };
+    let m = match probe_colspec_metrics(probe, &w, tag) {
+        Ok(m) => m,
+        Err(_) => return Some(false),
+    };
+    Some(column_baseline_wrap_cleared(&m, metrics, col))
+}
+
+fn measured_min_col_width_pc(
+    probe: &UnnecessaryWrapProbe<'_>,
+    plan: &AllocatePlan,
+    metrics: &TableMetrics,
+    report: &TableReport,
+    config: &AllocateConfig,
+    widths_pc: &[f64],
+    col: usize,
+    estimate_lo: f64,
+) -> Option<f64> {
+    if col >= plan.lower_bounds_pc.len() {
+        return None;
+    }
+    let others_lb: f64 = plan
+        .lower_bounds_pc
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != col)
+        .map(|(_, v)| *v)
+        .sum();
+    let mut lo = snap_declared_pc(estimate_lo.max(config.w_min_pc));
+    let mut hi = snap_declared_pc((plan.w_max_pc - others_lb).max(lo));
+    if !col_width_clears_unnecessary_wrap(
+        probe,
+        plan,
+        metrics,
+        report,
+        config,
+        widths_pc,
+        col,
+        hi,
+        &format!("c{col}_hi"),
+    )? {
+        return None;
+    }
+    if col_width_clears_unnecessary_wrap(
+        probe,
+        plan,
+        metrics,
+        report,
+        config,
+        widths_pc,
+        col,
+        lo,
+        &format!("c{col}_lo"),
+    )? {
+        return Some(lo);
+    }
+    let mut steps = 0usize;
+    const PC_GRID: f64 = 0.05;
+    while steps < WRAP_WIDTH_PROBE_MAX_STEPS && lo + 1e-9 < hi - PC_GRID {
+        steps += 1;
+        let mid = snap_declared_pc((lo + hi) / 2.0);
+        if col_width_clears_unnecessary_wrap(
+            probe,
+            plan,
+            metrics,
+            report,
+            config,
+            widths_pc,
+            col,
+            mid,
+            &format!("c{col}_s{steps}"),
+        )? {
+            hi = mid;
+        } else {
+            lo = snap_declared_pc(mid + PC_GRID);
+        }
+    }
+    Some(hi)
+}
+
+fn columns_with_unnecessary_wrap(report: &TableReport, metrics: &TableMetrics) -> Vec<usize> {
+    let mut cols = HashSet::new();
+    for cell in &report.metrics.cells {
+        if avoidable_wrap_cell(cell, metrics) {
+            cols.insert(cell.col);
+        }
+    }
+    let mut out: Vec<usize> = cols.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+fn lower_bounds_for_unnecessary_wrap_measured(
+    probe: &UnnecessaryWrapProbe<'_>,
+    plan: &AllocatePlan,
+    metrics: &TableMetrics,
+    report: &TableReport,
+    config: &AllocateConfig,
+    widths_pc: &[f64],
+) -> Option<Vec<f64>> {
+    let est = lower_bounds_for_unnecessary_wrap(plan, metrics, report, config, widths_pc)?;
+    let wrap_cols: Vec<usize> = columns_with_unnecessary_wrap(report, metrics)
+        .into_iter()
+        .filter(|&c| c < est.len() && est[c] > config.w_min_pc + 1e-6)
+        .collect();
+    if wrap_cols.is_empty() {
+        return None;
+    }
+    let mut measured = est.clone();
+    for col in wrap_cols {
+        // 実組版で解消できない列は飛ばし、解消できた列だけを上げる。
+        let Some(min_w) = measured_min_col_width_pc(
+            probe,
+            plan,
+            metrics,
+            report,
+            config,
+            widths_pc,
+            col,
+            measured[col],
+        ) else {
+            continue;
+        };
+        measured[col] = min_w.max(measured[col]);
+    }
+    let sum_lower: f64 = measured.iter().sum();
+    if sum_lower > plan.w_max_pc + 1e-6 {
+        return None;
+    }
+    Some(measured)
+}
+
+/// 不要折り返し列の下限だけを満たす幅（合計は下限の和）。`w_max` 内に収まるときだけ。
+/// `probe` があるときは実組版の二分探索で各列の最小幅を計測する。
+pub fn unnecessary_wrap_width_candidate(
+    plan: &AllocatePlan,
+    metrics: &TableMetrics,
+    report: &TableReport,
+    config: &AllocateConfig,
+    widths_pc: &[f64],
+    probe: Option<&UnnecessaryWrapProbe<'_>>,
+) -> Option<Vec<f64>> {
+    if !report
+        .metrics
+        .cells
+        .iter()
+        .any(|c| avoidable_wrap_cell(c, metrics))
+    {
+        return None;
+    }
+    let floors = match probe {
+        Some(p) => {
+            lower_bounds_for_unnecessary_wrap_measured(p, plan, metrics, report, config, widths_pc)?
+        }
+        None => lower_bounds_for_unnecessary_wrap(plan, metrics, report, config, widths_pc)?,
+    };
+    let n = floors.len();
+    if n != widths_pc.len() {
+        return None;
+    }
+    let w: Vec<f64> = (0..n)
+        .map(|j| widths_pc[j].max(floors[j]))
+        .collect();
+    let min_w: Vec<f64> = (0..n)
+        .map(|j| {
+            if w[j] > widths_pc[j] + 1e-6 {
+                w[j]
+            } else {
+                config.w_min_pc
+            }
+        })
+        .collect();
+    fit_within_max(&w, &min_w, plan.w_max_pc).ok()
+}
+
+fn lower_bounds_for_unnecessary_wrap(
+    plan: &AllocatePlan,
+    metrics: &TableMetrics,
+    report: &TableReport,
+    config: &AllocateConfig,
+    widths_pc: &[f64],
+) -> Option<Vec<f64>> {
+    let n = plan.lower_bounds_pc.len();
+    // 下限の見積もりは現行の折り返しから逆算した推定で、他列を詰められる限界を決めない。
+    // 詰めた結果が硬い制約を満たすかは、候補として実組版で測って決める。
+    let mut lower = vec![config.w_min_pc; n];
+    let mut cells: Vec<(bool, usize, f64)> = report
+        .metrics
+        .cells
+        .iter()
+        .filter(|c| c.col < n && avoidable_wrap_cell(c, metrics))
+        .map(|cell| {
+            let need_pc = unnecessary_wrap_declared_pc_floor(
+                cell,
+                metrics,
+                widths_pc,
+                plan.content_scale,
+                &plan.content_offset_pt,
+            )
+            .max(config.w_min_pc);
+            let split_expr = crate::cell_break::cell_split_expression_breaks(cell, metrics) > 0;
+            (split_expr, cell.col, need_pc)
+        })
+        .collect();
+    // 式が途中で割れる折り返しを先に解消し、全幅に収まる範囲で残りを足す。
+    cells.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    let mut has_wrap = false;
+    for (_, col, need_pc) in cells {
+        // 全幅に収まらない幅は、このセルでは到達できない（意図した複数行など）。
+        let others: f64 = lower.iter().sum::<f64>() - lower[col];
+        if others + need_pc.max(lower[col]) > plan.w_max_pc + 1e-6 {
+            continue;
+        }
+        has_wrap = true;
+        lower[col] = lower[col].max(need_pc);
+    }
+    if !has_wrap {
+        return None;
+    }
+    Some(lower)
 }
 
 fn line_ink(line: &crate::types::LineMetrics) -> f64 {
@@ -552,6 +1074,8 @@ pub fn z3_hard_lower_bounds_pc(
     const OVERFLOW_MARGIN_PT: f64 = 1.0;
 
     let ncols = widths_pc.len().min(metrics.columns);
+    // 折り返しの回避に依らない床（未分割の最長区間）。回避の床が全幅に収まらないときの退避先。
+    let mut structural = out.clone();
     for col_idx in 0..ncols {
         let box_w = crate::cell_break::column_box_pt(metrics, col_idx);
         let mut need_pt = 0.0_f64;
@@ -564,6 +1088,22 @@ pub fn z3_hard_lower_bounds_pc(
                 declared_pc_for_content_pt(content_scale, off, need_pt + FIT_MARGIN_PT);
             let need_pc = crate::objective::units_to_pc(crate::objective::req_pc_to_units(raw_pc));
             out[col_idx] = out[col_idx].max(need_pc).max(w_min_pc);
+            structural[col_idx] = out[col_idx];
+        }
+        for cell in metrics.cells.iter().filter(|c| c.col == col_idx) {
+            if !unnecessary_wrap_cell(cell, metrics) {
+                continue;
+            }
+            let floor_pc = unnecessary_wrap_declared_pc_floor(
+                cell,
+                metrics,
+                widths_pc,
+                content_scale,
+                content_offset_pt,
+            );
+            if floor_pc > 1e-9 {
+                out[col_idx] = out[col_idx].max(floor_pc).max(w_min_pc);
+            }
         }
     }
 
@@ -574,8 +1114,14 @@ pub fn z3_hard_lower_bounds_pc(
         let declared = widths_pc.get(col.col).copied().unwrap_or(w_min_pc);
         let need = declared + (col.overflow_total + OVERFLOW_MARGIN_PT) / content_scale;
         out[col.col] = out[col.col].max(need);
+        structural[col.col] = structural[col.col].max(need);
     }
 
+    // 折り返し回避の床を全部は満たせないとき、どの列の回避を諦めるかを床の削り方で決めない。
+    // 構造上の床だけを残し、折り返しの良し悪しは Z3 の目的関数に選ばせる。
+    if w_max_pc > 0.0 && out.iter().sum::<f64>() > w_max_pc + 1e-6 {
+        out = structural;
+    }
     soften_fit_floors_to_page(&mut out, metrics, w_min_pc, w_max_pc);
     out
 }
@@ -798,8 +1344,18 @@ pub fn pt_per_pc_from(metrics: &TableMetrics, pc_sum: f64) -> f64 {
 
 /// p 列内容幅 1pc あたりの pt（全列共通 scale）。
 pub fn column_pt_per_pc(metrics: &TableMetrics, widths_pc: &[f64]) -> Vec<f64> {
-    let scale = estimate_column_affine(metrics, widths_pc).scale;
-    vec![scale; metrics.columns.max(1)]
+    let fallback = estimate_column_affine(metrics, widths_pc).scale;
+    (0..metrics.columns.max(1))
+        .map(|j| {
+            let span = column_span_pt(metrics, j);
+            let w_pc = widths_pc.get(j).copied().unwrap_or(0.0);
+            if w_pc > 1e-9 && span > 1e-9 {
+                span / w_pc
+            } else {
+                fallback
+            }
+        })
+        .collect()
 }
 
 pub fn column_span_pt(metrics: &TableMetrics, col: usize) -> f64 {
@@ -944,6 +1500,66 @@ mod tests {
     }
 
     #[test]
+    fn data_prep_natural_plan_floors_smoke() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/verify/ir-system/dp-smoke-iter0/metrics.json"
+        );
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let tables: Vec<TableMetrics> = serde_json::from_str(&raw).expect("metrics json");
+        let Some(metrics) = tables.into_iter().next() else {
+            return;
+        };
+        let report = scored_report(&metrics);
+        let mut colspec = ColSpec::parse("@{}lclll@{}").unwrap();
+        colspec
+            .normalize_to_p_pc(crate::colspec::DEFAULT_INNER_WIDTH_PC)
+            .unwrap();
+        let widths = colspec.width_values().unwrap();
+        let plan = build_plan(
+            colspec,
+            &metrics,
+            &report,
+            &AllocateConfig { w_min_pc: 0.5 },
+        )
+        .unwrap();
+        let z3_lower = z3_hard_lower_bounds_pc(
+            &widths,
+            &metrics,
+            &report,
+            plan.content_scale,
+            &plan.content_offset_pt,
+            0.5,
+            plan.w_max_pc,
+        );
+        let z3_sum: f64 = z3_lower.iter().sum();
+        let mut response_model = crate::response_model::ResponseModel::default();
+        let samples = crate::response_model::extract_pdf_samples(&widths, &metrics, &[]);
+        response_model.add_samples(samples);
+        let problem = crate::solve::build_problem(
+            &metrics,
+            &response_model,
+            plan.w_max_pc,
+            plan.content_scale,
+            plan.content_offset_pt.clone(),
+            plan.pt_per_pc_col.clone(),
+            z3_lower,
+            Vec::new(),
+            Vec::new(),
+        );
+        let solutions = crate::solve::solve(&problem).expect("solve");
+        assert!(
+            !solutions.is_empty(),
+            "sum_L={:.2} w_max={:.2} z3_sum={:.2}",
+            plan.sum_lower_pc,
+            plan.w_max_pc,
+            z3_sum
+        );
+    }
+
+    #[test]
     fn two_col_plan_is_feasible() {
         let metrics = two_col_metrics();
         let report = scored_report(&metrics);
@@ -1043,6 +1659,66 @@ mod tests {
             softened.iter().zip(fit_only.iter()).any(|(s, f)| s + 1e-6 < *f),
             "at least one column floor should drop under page pressure"
         );
+    }
+
+    #[test]
+    fn unnecessary_wrap_candidate_respects_estimated_lower() {
+        let mut metrics = two_col_metrics();
+        let col1_w_pt = metrics.column_bounds[2] - metrics.column_bounds[1];
+        let ink_per_line = col1_w_pt * 0.4;
+        let sample = metrics
+            .cells
+            .iter()
+            .find(|c| c.row == 1 && c.col == 1)
+            .unwrap();
+        let x_left = sample.lines[0].x_left;
+        metrics.cells.retain(|c| !(c.row == 1 && c.col == 1));
+        metrics.cells.push(CellMetrics {
+            row: 1,
+            col: 1,
+            align: CellAlign::Left,
+            lines: vec![
+                LineMetrics {
+                    y: 49.0,
+                    x_left,
+                    x_used: x_left + ink_per_line,
+                    x_advance_used: x_left + ink_per_line,
+                    text: "AA".into(),
+                    max_gap: 0.0,
+                    ink_width: ink_per_line,
+                    glyphs: Vec::new(),
+                },
+                LineMetrics {
+                    y: 60.0,
+                    x_left,
+                    x_used: x_left + ink_per_line,
+                    x_advance_used: x_left + ink_per_line,
+                    text: "BB".into(),
+                    max_gap: 0.0,
+                    ink_width: ink_per_line,
+                    glyphs: Vec::new(),
+                },
+            ],
+        });
+        let wrapped = metrics
+            .cells
+            .iter()
+            .find(|c| c.row == 1 && c.col == 1)
+            .unwrap();
+        assert!(unnecessary_wrap_cell(wrapped, &metrics));
+        let report = scored_report(&metrics);
+        let colspec = ColSpec::parse("|p{8pc}|p{12pc}|").unwrap();
+        let config = AllocateConfig { w_min_pc: 0.5 };
+        let plan = build_plan(colspec.clone(), &metrics, &report, &config).unwrap();
+        let w0 = colspec.width_values().unwrap();
+        let est = lower_bounds_for_unnecessary_wrap(&plan, &metrics, &report, &config, &w0)
+            .expect("wrap lower bounds");
+        let w =
+            unnecessary_wrap_width_candidate(&plan, &metrics, &report, &config, &w0, None)
+                .expect("wrap width candidate");
+        for (j, (&wj, &ej)) in w.iter().zip(est.iter()).enumerate() {
+            assert!(wj + 1e-6 >= ej, "col{j} w={wj:.2} est={ej:.2}");
+        }
     }
 
     #[test]

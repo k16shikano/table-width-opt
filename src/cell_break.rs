@@ -26,16 +26,41 @@ pub struct ColumnCompressionBudget {
 pub struct LayoutCandidate {
     pub width_pt: f64,
     pub n_lines: u8,
-    /// 非空白文字数（行ごと）
+    /// 実質文字数（行ごと）
     pub line_chars: Vec<usize>,
     /// 各行の内容幅（pt）。wrap 時に segment ごと保存。
     pub line_widths_pt: Vec<f64>,
     /// 複数行 layout のうち `line_chars==1` の行数。1行 layout では常に 0。
     pub one_char_lines: u8,
+    /// 括弧が開いたまま行が切れている数（式・シグネチャが途中で割れた切れ目）。
+    pub split_expr_breaks: u8,
 }
 
-pub fn significant_chars(text: &str) -> usize {
-    text.chars().filter(|c| !c.is_whitespace()).count()
+const TRAILING_IGNORED_CHARS: &str = "」』）】〕〉》］｝”’。、，．";
+
+fn is_trailing_ignored_char(c: char) -> bool {
+    TRAILING_IGNORED_CHARS.contains(c)
+}
+
+/// 非空白文字のうち末尾の閉じ括弧・句読点を除いた文字数。
+pub fn effective_char_count(text: &str) -> usize {
+    let mut chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    while matches!(chars.last(), Some(c) if is_trailing_ignored_char(*c)) {
+        chars.pop();
+    }
+    chars.len()
+}
+
+fn segment_effective_char_count(glyphs: &[GlyphMetric], start: usize, end: usize) -> usize {
+    if start >= end {
+        return 0;
+    }
+    let s: String = glyphs[start..end].iter().map(|g| g.ch).collect();
+    effective_char_count(&s)
+}
+
+fn glyphs_effective_char_count(glyphs: &[GlyphMetric]) -> usize {
+    segment_effective_char_count(glyphs, 0, glyphs.len())
 }
 
 pub fn count_one_char_lines(n_lines: u8, line_chars: &[usize]) -> u8 {
@@ -53,6 +78,7 @@ pub fn layout_candidate(
 ) -> LayoutCandidate {
     LayoutCandidate {
         one_char_lines: count_one_char_lines(n_lines, &line_chars),
+        split_expr_breaks: 0,
         width_pt,
         n_lines,
         line_chars,
@@ -60,14 +86,120 @@ pub fn layout_candidate(
     }
 }
 
+/// 各行が短い記号だけの縦積み（`\vdots` 等）。折り返し・1文字行の判定から除外する。
+pub fn is_vertical_symbol_stack(cell: &CellMetrics) -> bool {
+    if cell.lines.len() < 2 {
+        return false;
+    }
+    for line in &cell.lines {
+        let t = line.text.trim();
+        if t.is_empty() {
+            return false;
+        }
+        if t.chars().count() > 3 {
+            return false;
+        }
+        if !t
+            .chars()
+            .all(|c| !c.is_alphanumeric() && !is_cjk(c))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// TeX が折り返したセルか。全行を一行に並べた幅が列の内容幅に収まるなら、
 /// 複数行に見えても折り返しではない（\vdots など縦に並ぶ記号）。
 pub fn cell_has_wrap(cell: &CellMetrics, box_w: f64) -> bool {
+    if is_vertical_symbol_stack(cell) {
+        return false;
+    }
     if cell.lines.len() <= 1 {
         return false;
     }
     let unwrapped: f64 = cell.lines.iter().map(line_content_width_pt).sum();
     unwrapped > box_w
+}
+
+/// 計測行が複数あるのに、内容が列幅に収まる折り返し（不要改行）。
+pub fn unnecessary_wrap_in_box(lines: &[LineMetrics], box_w: f64) -> bool {
+    if lines.len() <= 1 {
+        return false;
+    }
+    let intrinsic: f64 = lines.iter().map(line_content_width_pt).sum();
+    if intrinsic <= box_w * 0.98 {
+        return true;
+    }
+    let min_x = lines.iter().map(|l| l.x_left).fold(f64::INFINITY, f64::min);
+    let max_x = lines
+        .iter()
+        .map(|l| l.x_used)
+        .fold(f64::NEG_INFINITY, f64::max);
+    (max_x - min_x) <= box_w * 0.98
+}
+
+/// 実組版で観測された「余分な行」数。TeX 折り返しと不要改行を数え、縦積み記号は除く。
+pub fn cell_observed_extra_lines(cell: &CellMetrics, metrics: &TableMetrics) -> u32 {
+    if is_vertical_symbol_stack(cell) {
+        return 0;
+    }
+    let n = cell.lines.len();
+    if n <= 1 {
+        return 0;
+    }
+    let box_w = column_box_pt(metrics, cell.col);
+    if cell_has_wrap(cell, box_w) {
+        return (n - 1) as u32;
+    }
+    if !unnecessary_wrap_in_box(&cell.lines, box_w) {
+        return 0;
+    }
+    if cell
+        .lines
+        .iter()
+        .all(|l| effective_char_count(&l.text) <= 1)
+    {
+        return 0;
+    }
+    (n - 1) as u32
+}
+
+/// 行の並びのうち、括弧が開いたまま切れている行の境の数。
+/// 英数字や記号の並び（式・識別子・シグネチャ）は語間の空白でしか切れず、
+/// 切れ目が括弧の内側に出ると式が割れる。完結した式どうしの境（意図した複数行）は数えない。
+/// 和文は字間のどこでも切れるので、行の境の前後が共に非 CJK の場合だけを対象にする。
+pub fn split_expression_breaks_in_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> u32 {
+    let lines: Vec<&str> = lines.into_iter().collect();
+    let mut depth: i32 = 0;
+    let mut count = 0u32;
+    for pair in lines.windows(2) {
+        for ch in pair[0].chars() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        let last = pair[0].chars().rev().find(|c| !c.is_whitespace());
+        let first = pair[1].chars().find(|c| !c.is_whitespace());
+        if depth > 0 && matches!((last, first), (Some(a), Some(b)) if !is_cjk(a) && !is_cjk(b)) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// 折り返したセルで、括弧が開いたまま行が切れている数。
+pub fn cell_split_expression_breaks(cell: &CellMetrics, metrics: &TableMetrics) -> u32 {
+    if is_vertical_symbol_stack(cell) || cell.lines.len() <= 1 {
+        return 0;
+    }
+    let box_w = column_box_pt(metrics, cell.col);
+    if !cell_has_wrap(cell, box_w) && !unnecessary_wrap_in_box(&cell.lines, box_w) {
+        return 0;
+    }
+    split_expression_breaks_in_lines(cell.lines.iter().map(|l| l.text.as_str()))
 }
 
 pub fn column_box_pt(metrics: &TableMetrics, col: usize) -> f64 {
@@ -98,12 +230,15 @@ pub fn cell_min_content_pt(cell: &CellMetrics, box_w: f64) -> f64 {
 }
 
 pub fn pdf_cell_one_char_lines(cell: &CellMetrics, box_w: f64) -> u32 {
+    if is_vertical_symbol_stack(cell) {
+        return 0;
+    }
     if !cell_has_wrap(cell, box_w) {
         return 0;
     }
     cell.lines
         .iter()
-        .filter(|l| significant_chars(&l.text) == 1)
+        .filter(|l| effective_char_count(&l.text) == 1)
         .count() as u32
 }
 
@@ -450,6 +585,22 @@ pub fn line_content_width_pt(line: &LineMetrics) -> f64 {
     }
 }
 
+/// 複数行セルを一行につないだときの内容幅（pt）。各行の墨幅の合計に、
+/// 計測行幅との差（行内の語間と組版寄せの余り）を足したもの。
+pub fn cell_joined_single_line_content_pt(cell: &CellMetrics) -> f64 {
+    let ink: f64 = cell.lines.iter().map(line_content_width_pt).sum();
+    if cell.lines.is_empty() {
+        return 0.0;
+    }
+    let advance: f64 = cell
+        .lines
+        .iter()
+        .map(|l| (l.x_used - l.x_left).max(0.0))
+        .sum();
+    let word_gaps = (ink - advance).max(0.0);
+    ink + word_gaps
+}
+
 fn glyph_extent(glyphs: &[GlyphMetric]) -> f64 {
     if glyphs.is_empty() {
         return 0.0;
@@ -673,7 +824,7 @@ fn layout_from_line_ends(
         } else {
             glyph_extent(&glyphs[start..end])
         };
-        line_chars.push(end - start);
+        line_chars.push(segment_effective_char_count(glyphs, start, end));
         line_widths_pt.push(w);
         max_w = max_w.max(w);
         start = end;
@@ -684,16 +835,28 @@ fn layout_from_line_ends(
         } else {
             glyph_extent(&glyphs[start..])
         };
-        line_chars.push(glyphs.len() - start);
+        line_chars.push(segment_effective_char_count(glyphs, start, glyphs.len()));
         line_widths_pt.push(w);
         max_w = max_w.max(w);
     }
-    layout_candidate(
+    let mut bounds: Vec<usize> = Vec::with_capacity(line_ends.len() + 2);
+    bounds.push(0);
+    bounds.extend(line_ends.iter().copied().filter(|&e| e > 0 && e < glyphs.len()));
+    bounds.push(glyphs.len());
+    bounds.dedup();
+    let texts: Vec<String> = bounds
+        .windows(2)
+        .map(|r| glyphs[r[0]..r[1]].iter().map(|g| g.ch).collect())
+        .collect();
+    let mut layout = layout_candidate(
         max_w,
         line_chars.len().min(255) as u8,
         line_chars,
         line_widths_pt,
-    )
+    );
+    layout.split_expr_breaks =
+        split_expression_breaks_in_lines(texts.iter().map(|t| t.as_str())).min(255) as u8;
+    layout
 }
 
 pub fn wrap_glyphs_at_width(
@@ -711,7 +874,12 @@ pub fn wrap_glyphs_at_width(
         glyph_extent(glyphs)
     };
     if one_line <= width_pt + 1e-6 {
-        return layout_candidate(one_line, 1, vec![glyphs.len()], vec![one_line]);
+        return layout_candidate(
+            one_line,
+            1,
+            vec![glyphs_effective_char_count(glyphs)],
+            vec![one_line],
+        );
     }
     let mut line_ends = Vec::new();
     let mut line_start = 0usize;
@@ -771,7 +939,12 @@ fn enumerate_break_layouts(
     } else {
         glyph_extent(glyphs)
     };
-    push(layout_candidate(one_w, 1, vec![glyphs.len()], vec![one_w]));
+    push(layout_candidate(
+        one_w,
+        1,
+        vec![glyphs_effective_char_count(glyphs)],
+        vec![one_w],
+    ));
 
     let valid_breaks: Vec<usize> = (1..glyphs.len())
         .filter(|&p| break_allowed(glyphs, p, observed))
@@ -876,7 +1049,7 @@ pub fn measured_layout_at_content(
     let line_chars: Vec<usize> = cell
         .lines
         .iter()
-        .map(|l| significant_chars(&l.text))
+        .map(|l| effective_char_count(&l.text))
         .collect();
     if line_chars.iter().all(|&n| n == 0) {
         return None;
@@ -891,12 +1064,11 @@ pub fn measured_layout_at_content(
         return None;
     }
     let n_lines = cell.lines.len().min(255) as u8;
-    Some(layout_candidate(
-        width_pt,
-        n_lines,
-        line_chars,
-        line_widths_pt,
-    ))
+    let mut layout = layout_candidate(width_pt, n_lines, line_chars, line_widths_pt);
+    layout.split_expr_breaks =
+        split_expression_breaks_in_lines(cell.lines.iter().map(|l| l.text.as_str())).min(255)
+            as u8;
+    Some(layout)
 }
 
 pub fn measured_layout(cell: &CellMetrics) -> Option<LayoutCandidate> {
@@ -969,6 +1141,18 @@ mod tests {
     }
 
     #[test]
+    fn joined_single_line_width_includes_inter_glyph_gaps() {
+        let mut cell = cell(&[("left", 40.0), ("right", 30.0)]);
+        cell.lines[0].x_used = cell.lines[0].x_left + 36.0;
+        cell.lines[1].x_used = cell.lines[1].x_left + 26.0;
+        let joined = cell_joined_single_line_content_pt(&cell);
+        assert!(
+            (joined - 78.0).abs() < 1e-6,
+            "joined width should be ink plus (ink - advance), got {joined}"
+        );
+    }
+
+    #[test]
     fn multiline_cell_has_one_line_at_wide_width_only() {
         let c = cell(&[("module.func.", 40.0), ("invoke()", 30.0)]);
         let entries = build_response_table(&c, 10.0, 0.0, 10.0);
@@ -1038,6 +1222,59 @@ mod tests {
     }
 
     #[test]
+    fn vertical_symbol_stack_excluded_from_wrap_metrics() {
+        let dots = cell(&[("⋮", 2.0), ("⋮", 2.0), ("⋮", 2.0)]);
+        assert!(super::is_vertical_symbol_stack(&dots));
+        assert!(!super::cell_has_wrap(&dots, 1.0));
+        assert_eq!(super::cell_observed_extra_lines(&dots, &two_col_table_metrics()), 0);
+        assert_eq!(super::pdf_cell_one_char_lines(&dots, 1.0), 0);
+        let mixed = cell(&[("ab", 4.0), ("⋮", 2.0)]);
+        assert!(!super::is_vertical_symbol_stack(&mixed));
+    }
+
+    fn two_col_table_metrics() -> TableMetrics {
+        TableMetrics {
+            page: 0,
+            table_index: 0,
+            columns: 2,
+            rows: 1,
+            column_bounds: vec![0.0, 50.0, 100.0],
+            vline_x_positions: Vec::new(),
+            used_vline_bounds: false,
+            cells: Vec::new(),
+            page_overflow: crate::types::PageOverflow {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+            table_slack_right: 0.0,
+            text_area_left: 0.0,
+            text_area_right: 200.0,
+            table_ink_right: 100.0,
+            content_inset_left: 0.0,
+            content_inset_right: 0.0,
+        }
+    }
+
+    #[test]
+    fn effective_char_count_trailing_bracket_and_punctuation() {
+        assert_eq!(effective_char_count("手】"), 1);
+        assert_eq!(effective_char_count("手。"), 1);
+        assert_eq!(effective_char_count("手、"), 1);
+        assert_eq!(effective_char_count("語）"), 1);
+        assert_eq!(effective_char_count("手"), 1);
+        assert_eq!(effective_char_count("】"), 0);
+        assert_eq!(effective_char_count("。"), 0);
+        assert_eq!(effective_char_count("手語。"), 2);
+        assert_eq!(pdf_cell_one_char_lines(&cell(&[("手語", 40.0), ("手】", 5.0)]), 10.0), 1);
+        assert_eq!(
+            pdf_cell_one_char_lines(&cell(&[("手語。", 40.0), ("。", 5.0)]), 10.0),
+            0
+        );
+    }
+
+    #[test]
     fn one_char_lines_counts_multiline_only() {
         let with_one = layout_candidate(50.0, 2, vec![1, 10], vec![5.0, 45.0]);
         assert_eq!(with_one.one_char_lines, 1);
@@ -1053,6 +1290,42 @@ mod tests {
     }
 
     #[test]
+    fn unnecessary_horizontal_wrap_counts_observed_extra_lines() {
+        let c = cell(&[("ReadDir(name", 70.0), ("string)err", 70.0)]);
+        let box_w = 150.0;
+        assert!(!cell_has_wrap(&c, box_w));
+        assert!(unnecessary_wrap_in_box(&c.lines, box_w));
+        let metrics = TableMetrics {
+            page: 0,
+            table_index: 0,
+            columns: 2,
+            rows: 1,
+            column_bounds: vec![0.0, 110.0, 200.0],
+            vline_x_positions: Vec::new(),
+            used_vline_bounds: false,
+            cells: vec![CellMetrics {
+                row: 0,
+                col: 0,
+                align: crate::types::CellAlign::Left,
+                lines: c.lines.clone(),
+            }],
+            page_overflow: crate::types::PageOverflow {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+            table_slack_right: 0.0,
+            text_area_left: 0.0,
+            text_area_right: 300.0,
+            table_ink_right: 200.0,
+            content_inset_left: 0.0,
+            content_inset_right: 0.0,
+        };
+        assert_eq!(cell_observed_extra_lines(&metrics.cells[0], &metrics), 1);
+    }
+
+    #[test]
     fn stacked_single_glyphs_are_not_wrap() {
         let c = cell(&[(".", 5.0), (".", 5.0), (".", 5.0)]);
         assert!(!cell_has_wrap(&c, 80.0));
@@ -1061,6 +1334,39 @@ mod tests {
         let wide = layout_at_width_pc(&entries, 8.0, 10.0);
         assert_eq!(wide.n_lines, 1);
         assert_eq!(wide.one_char_lines, 0);
+    }
+
+    #[test]
+    fn stacked_single_glyph_lines_are_not_observed_extra() {
+        let c = cell(&[(".", 5.0), (".", 5.0), (".", 5.0)]);
+        let metrics = TableMetrics {
+            page: 0,
+            table_index: 0,
+            columns: 1,
+            rows: 1,
+            column_bounds: vec![0.0, 100.0],
+            vline_x_positions: Vec::new(),
+            used_vline_bounds: false,
+            cells: vec![CellMetrics {
+                row: 0,
+                col: 0,
+                align: crate::types::CellAlign::Left,
+                lines: c.lines.clone(),
+            }],
+            page_overflow: crate::types::PageOverflow {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+            table_slack_right: 0.0,
+            text_area_left: 0.0,
+            text_area_right: 300.0,
+            table_ink_right: 100.0,
+            content_inset_left: 0.0,
+            content_inset_right: 0.0,
+        };
+        assert_eq!(cell_observed_extra_lines(&metrics.cells[0], &metrics), 0);
     }
 
     #[test]

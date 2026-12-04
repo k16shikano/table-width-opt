@@ -30,6 +30,7 @@ pub struct WidthProblem {
     /// 列ごとの宣言幅ハード下限（pc）。はみ出し観測由来。割当用 ink 下限ではない。
     pub lower_bounds_pc: Vec<f64>,
     pub nogood_widths: Vec<Vec<f64>>,
+    pub width_cuts: Vec<objective::WidthCut>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,7 @@ pub fn build_problem(
     pt_per_pc_col: Vec<f64>,
     lower_bounds_pc: Vec<f64>,
     nogood_widths: Vec<Vec<f64>>,
+    width_cuts: Vec<objective::WidthCut>,
 ) -> WidthProblem {
     let mut cells = Vec::new();
     for (index, cell) in base_metrics.cells.iter().enumerate() {
@@ -82,10 +84,42 @@ pub fn build_problem(
         pt_per_pc_col,
         lower_bounds_pc,
         nogood_widths,
+        width_cuts,
     }
 }
 
+/// 幅の解を求める。
+///
+/// 次の順に制約を緩め、最初に解が得られた段階で返す。
+/// 1. 全制約。
+/// 2. 列の余り（`content − 最長行`）の許容幅を硬制約から外し、目的関数の列誤差で最小化する。
+/// 3. さらに、実測のフィードバックから導いた幅カットも外す（床・重複除外・1 文字行 0 は残す）。
+///    カットは実測の違反から単調性で導いた推定で、床と矛盾することがある。
 pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
+    let strict = solve_with_fit(problem, true, true)?;
+    if !strict.is_empty() {
+        return Ok(strict);
+    }
+    let relaxed = solve_with_fit(problem, false, true)?;
+    if !relaxed.is_empty() {
+        eprintln!("Z3: 列の余りの硬制約を満たす幅がないため、列誤差の最小化に切り替えた");
+        return Ok(relaxed);
+    }
+    if problem.width_cuts.is_empty() {
+        return Ok(relaxed);
+    }
+    let without_cuts = solve_with_fit(problem, false, false)?;
+    if !without_cuts.is_empty() {
+        eprintln!("Z3: 幅カットが床と矛盾するため、カットを外して解いた");
+    }
+    Ok(without_cuts)
+}
+
+fn solve_with_fit(
+    problem: &WidthProblem,
+    enforce_fit: bool,
+    enforce_cuts: bool,
+) -> Result<Vec<WidthSolution>> {
     if problem.cells.is_empty() || problem.pt_per_pc_col.is_empty() {
         return Ok(Vec::new());
     }
@@ -106,15 +140,28 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
     let w: Vec<Int> = (0..ncols)
         .map(|j| {
             let v = Int::new_const(&ctx, format!("w_{j}"));
-            solver.assert(&v.ge(&Int::from_i64(&ctx, lower_units[j])));
             v
         })
         .collect();
+    let mut recorded: Vec<(String, Bool)> = Vec::new();
+    macro_rules! track {
+        ($name:expr, $expr:expr) => {{
+            let constraint: Bool = $expr;
+            solver.assert(&constraint);
+            recorded.push(($name, constraint));
+        }};
+    }
+    for (j, var) in w.iter().enumerate() {
+        track!(
+            format!("lower_bound[col{j}]"),
+            var.ge(&Int::from_i64(&ctx, lower_units[j]))
+        );
+    }
 
     let candidate_sets: Vec<Vec<i64>> = (0..ncols)
         .map(|j| column_width_candidates(problem, j, lower_units[j], w_max_u))
         .collect();
-    for (var, candidates) in w.iter().zip(candidate_sets.iter()) {
+    for (j, (var, candidates)) in w.iter().zip(candidate_sets.iter()).enumerate() {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -123,7 +170,7 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
             .map(|&value| var._eq(&Int::from_i64(&ctx, value)))
             .collect();
         let refs: Vec<&Bool> = equalities.iter().collect();
-        solver.assert(&Bool::or(&ctx, &refs));
+        track!(format!("candidate_widths[col{j}]"), Bool::or(&ctx, &refs));
     }
 
     for nogood in &problem.nogood_widths {
@@ -134,7 +181,21 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
         }
         if !neq_terms.is_empty() {
             let refs: Vec<&Bool> = neq_terms.iter().collect();
-            solver.assert(&Bool::or(&ctx, &refs));
+            track!("nogood".to_string(), Bool::or(&ctx, &refs));
+        }
+    }
+    for cut in problem.width_cuts.iter().filter(|_| enforce_cuts) {
+        match cut {
+            objective::WidthCut::ColumnAtMost { col, max_units } => {
+                if *col < ncols {
+                    track!(format!("cut_at_most[col{col}]"), w[*col].le(&Int::from_i64(&ctx, *max_units)));
+                }
+            }
+            objective::WidthCut::ColumnAtLeast { col, min_units } => {
+                if *col < ncols {
+                    track!(format!("cut_at_least[col{col}]"), w[*col].ge(&Int::from_i64(&ctx, *min_units)));
+                }
+            }
         }
     }
 
@@ -162,15 +223,30 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
         let absolute = difference
             .ge(&zero)
             .ite(&difference, &(-difference.clone()));
-        // フィット誤差は、最長行が内容幅よりマージンぶん短い幅を目標にする（lex 最小化、ハード断言しない）。
+        // フィット誤差は、最長行が内容幅よりマージンぶん短い幅を目標にする（lex 最小化）。
         let beyond_tolerance = absolute - unit_milli.clone();
         column_error = column_error + beyond_tolerance.ge(&zero).ite(&beyond_tolerance, &zero);
+
+        let ppc = problem.pt_per_pc_col.get(j).copied().unwrap_or(1.0);
+        let allow_milli = (objective::column_discrete_allow_pt(ppc) * 1000.0).round() as i64;
+        let fit_gap = content - max_line;
+        if enforce_fit {
+            track!(
+                format!("fit_gap_upper[col{j}]"),
+                fit_gap.le(&Int::from_i64(&ctx, allow_milli))
+            );
+            track!(
+                format!("fit_gap_lower[col{j}]"),
+                fit_gap.ge(&Int::from_i64(&ctx, -allow_milli))
+            );
+        }
     }
 
     let sum_w: Int = w.iter().cloned().fold(zero.clone(), |a, b| a + b);
-    solver.assert(&sum_w.le(&Int::from_i64(&ctx, w_max_u)));
+    track!("sum_width_le_w_max".to_string(), sum_w.le(&Int::from_i64(&ctx, w_max_u)));
 
     let mut extra_lines = zero.clone();
+    let mut split_expr = zero.clone();
     let mut cell_line_counts = Vec::new();
 
     for cell in &problem.cells {
@@ -188,13 +264,20 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
                 |l| l.extra_lines() as u64,
                 &ctx,
             );
+        split_expr = split_expr
+            + piecewise_u64(
+                &w[cell.col],
+                &cell.response,
+                |layout| layout.split_expr_breaks as u64,
+                &ctx,
+            );
         let one_char = piecewise_u64(
             &w[cell.col],
             &cell.response,
             |layout| layout.one_char_lines as u64,
             &ctx,
         );
-        solver.assert(&one_char._eq(&zero));
+        track!(format!("no_one_char_line[col{}]", cell.col), one_char._eq(&zero));
     }
     if cell_line_counts.len() > 1 {
         let two = Int::from_i64(&ctx, 2);
@@ -211,14 +294,18 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
                 }
                 other_max = other_max.ge(value).ite(&other_max, value);
             }
-            solver.assert(&lines.le(&(other_max + two.clone())));
+            track!(format!("line_count_guard[cell{index}]"), lines.le(&(other_max + two.clone())));
         }
     }
 
     if !matches!(solver.check(), SatResult::Sat) {
+        report_unsat_core(&ctx, &recorded);
         return Ok(Vec::new());
     }
 
+    // 式が途中で割れる切れ目は、列の余りや行数より先に減らす（実組版の比較順と同じ）。
+    let optimum_split_expr =
+        lex_minimize(&solver, &ctx, &split_expr).context("minimize split expression breaks")?;
     let optimum_column_error =
         lex_minimize(&solver, &ctx, &column_error).context("minimize column fit error")?;
     let optimum_extra_lines =
@@ -262,7 +349,10 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
             continue;
         }
         let values = solver_values(problem, &width_units);
-        if values.0 != optimum_column_error || values.1 != optimum_extra_lines {
+        if values.0 != optimum_column_error
+            || values.1 != optimum_extra_lines
+            || split_expr_total(problem, &width_units) != optimum_split_expr
+        {
             continue;
         }
         if !line_count_guard(problem, &width_units) {
@@ -329,6 +419,19 @@ pub fn solve(problem: &WidthProblem) -> Result<Vec<WidthSolution>> {
     Ok(kept)
 }
 
+/// 応答表上の全セル layout（行数と行内字数）を幅ベクトルごとに列挙する。
+pub fn layout_signature(problem: &WidthProblem, widths_pc: &[f64]) -> Vec<(u8, Vec<usize>)> {
+    problem
+        .cells
+        .iter()
+        .map(|cell| {
+            let w_u = objective::pc_to_units(widths_pc.get(cell.col).copied().unwrap_or(0.0));
+            let layout = layout_at_width_units(&cell.response, w_u);
+            (layout.n_lines, layout.line_chars)
+        })
+        .collect()
+}
+
 fn evaluate_analytic(problem: &WidthProblem, widths_pc: &[f64]) -> ObjectiveBreakdown {
     let mut layouts = Vec::new();
     let mut cols = Vec::new();
@@ -347,6 +450,36 @@ fn evaluate_analytic(problem: &WidthProblem, widths_pc: &[f64]) -> ObjectiveBrea
         problem.content_scale,
         &problem.content_offset_pt,
     )
+}
+
+/// 解なしになったとき、どの制約群が矛盾しているかを stderr に出す。
+fn report_unsat_core(ctx: &z3::Context, recorded: &[(String, Bool)]) {
+    let solver = Solver::new(ctx);
+    let mut assumptions: Vec<Bool> = Vec::new();
+    for (index, (name, constraint)) in recorded.iter().enumerate() {
+        let label = Bool::new_const(ctx, format!("c{index}:{name}"));
+        solver.assert(&label.iff(constraint));
+        assumptions.push(label);
+    }
+    if !matches!(solver.check_assumptions(&assumptions), SatResult::Unsat) {
+        return;
+    }
+    let core: Vec<String> = solver
+        .get_unsat_core()
+        .iter()
+        .map(|b| b.to_string())
+        .collect();
+    eprintln!("Z3 unsat core: {}", core.join(", "));
+}
+
+fn split_expr_total(problem: &WidthProblem, widths: &[i64]) -> i64 {
+    problem
+        .cells
+        .iter()
+        .map(|cell| {
+            layout_at_width_units(&cell.response, widths[cell.col]).split_expr_breaks as i64
+        })
+        .sum()
 }
 
 fn solver_values(problem: &WidthProblem, widths: &[i64]) -> (i64, i64, i64, i64) {
@@ -557,6 +690,10 @@ pub fn describe(problem: &WidthProblem) -> HashMap<String, String> {
         "nogood_count".into(),
         problem.nogood_widths.len().to_string(),
     );
+    m.insert(
+        "width_cut_count".into(),
+        problem.width_cuts.len().to_string(),
+    );
     m.insert("solver".into(), "z3_width_only".into());
     m
 }
@@ -657,6 +794,7 @@ mod tests {
             pt_per_pc_col: vec![10.0, 10.0],
             lower_bounds_pc: vec![0.5, 0.5],
             nogood_widths: Vec::new(),
+            width_cuts: Vec::new(),
         };
         assert!(!solve(&problem).unwrap().is_empty());
     }
@@ -693,6 +831,7 @@ mod tests {
                 w_max,
             ),
             Vec::new(),
+            Vec::new(),
         );
         let solutions = solve(&problem).expect("z3");
         let Some(sol) = solutions.first() else {
@@ -704,6 +843,53 @@ mod tests {
             "sum {sum:.2} > w_max {:.2}",
             plan.w_max_pc
         );
+    }
+
+    #[test]
+    fn column_at_most_cut_excludes_wider_column() {
+        let metrics = two_col_metrics();
+        let weights = PenaltyWeights::default();
+        let report = analyze(&metrics, &weights);
+        let colspec = ColSpec::parse("|p{8pc}|p{12pc}|").unwrap();
+        let widths0 = colspec.width_values().unwrap();
+        let plan = allocate::build_plan(
+            colspec,
+            &metrics,
+            &report,
+            &AllocateConfig { w_min_pc: 0.5 },
+        )
+        .unwrap();
+        let w_max = plan.w_max_pc;
+        let problem = build_problem(
+            &metrics,
+            &ResponseModel::default(),
+            w_max,
+            plan.content_scale,
+            plan.content_offset_pt.clone(),
+            plan.pt_per_pc_col.clone(),
+            allocate::z3_hard_lower_bounds_pc(
+                &widths0,
+                &metrics,
+                &report,
+                plan.content_scale,
+                &plan.content_offset_pt,
+                0.5,
+                w_max,
+            ),
+            Vec::new(),
+            vec![objective::WidthCut::ColumnAtMost {
+                col: 0,
+                max_units: objective::pc_to_units(6.0),
+            }],
+        );
+        let solutions = solve(&problem).expect("z3");
+        for sol in &solutions {
+            assert!(
+                sol.widths_pc[0] <= 6.0 + 1e-9,
+                "col0 {} should respect ColumnAtMost 6pc",
+                sol.widths_pc[0]
+            );
+        }
     }
 
     #[test]
@@ -739,6 +925,7 @@ mod tests {
                 0.5,
                 plan.w_max_pc,
             ),
+            Vec::new(),
             Vec::new(),
         );
         assert!(

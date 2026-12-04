@@ -148,6 +148,12 @@ impl ColSpec {
         self.columns.len()
     }
 
+    /// 全列が `l`/`c`/`r` 等の幅なし指定のみか。
+    pub fn all_width_auto(&self) -> bool {
+        self.columns
+            .iter()
+            .all(|c| matches!(c.width, WidthValue::Auto))
+    }
 
     pub fn width_value(&self, col: usize) -> Result<f64> {
         match &self.columns[col].width {
@@ -219,6 +225,17 @@ impl ColSpec {
         };
 
         for (i, col) in self.columns.iter_mut().enumerate() {
+            if col.prefix.is_none() {
+                let prefix = match col.kind {
+                    'c' => Some(r">{\centering\arraybackslash}".to_string()),
+                    'l' => Some(r">{\raggedright\arraybackslash}".to_string()),
+                    'r' => Some(r">{\raggedleft\arraybackslash}".to_string()),
+                    _ => None,
+                };
+                if let Some(p) = prefix {
+                    col.prefix = Some(p);
+                }
+            }
             col.kind = 'p';
             let pc = known[i].unwrap_or(auto_each);
             col.width = WidthValue::Pc(pc);
@@ -495,7 +512,29 @@ mod tests {
         for w in &widths {
             assert!((w - 9.0).abs() < 0.01, "equal share of 27pc, got {w}");
         }
-        assert_eq!(parsed.format(), "|p{9.00pc}|p{9.00pc}|p{9.00pc}|");
+        let formatted = parsed.format();
+        assert!(formatted.contains(r">{\raggedright\arraybackslash}p{9.00pc}"));
+        assert!(formatted.contains(r">{\centering\arraybackslash}p{9.00pc}"));
+        assert!(formatted.contains(r">{\raggedleft\arraybackslash}p{9.00pc}"));
+    }
+
+    #[test]
+    fn normalize_cl_at_preserves_center_and_left_prefix() {
+        let mut parsed = ColSpec::parse("@{}cl@{}").unwrap();
+        parsed.normalize_to_p_pc(27.0).unwrap();
+        let formatted = parsed.format();
+        assert!(formatted.contains(r">{\centering\arraybackslash}"));
+        assert!(formatted.contains(r">{\raggedright\arraybackslash}"));
+        assert!(!formatted.contains("|c|") && !formatted.contains("|l|"));
+    }
+
+    #[test]
+    fn normalize_does_not_overwrite_existing_prefix() {
+        let spec = r"|>{\raggedleft\arraybackslash}r|";
+        let mut parsed = ColSpec::parse(spec).unwrap();
+        parsed.normalize_to_p_pc(27.0).unwrap();
+        assert_eq!(parsed.columns[0].prefix.as_deref(), Some(r">{\raggedleft\arraybackslash}"));
+        assert_eq!(parsed.columns[0].prefix.as_ref().unwrap().matches('>').count(), 1);
     }
 
     #[test]
