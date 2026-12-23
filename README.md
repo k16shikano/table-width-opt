@@ -3,12 +3,12 @@
 LaTeXの表環境の最適な列幅を探索するやつ。
 
 - `tabular`、`tabulary`、`longtable`に対応
-- 組版は`uplatex`と`dvipdfmx`が前提
-- 表の列指定子は、すべて`p{...}`（または`m{...}`）で設定される（右寄せとか必要なら列幅を最適化してから個別に`{...}>`で設定する）
+- 現状の実装は、組版に`uplatex`と`dvipdfmx`を呼ぶ
+- 出力の列指定子はすべて`p{...}`（または`m{...}`）になる。入力の`l`、`c`、`r`は、それぞれ`>{\raggedright\arraybackslash}p{...}`、`>{\centering\arraybackslash}p{...}`、`>{\raggedleft\arraybackslash}p{...}`へ変換される
 
-![three-col fixture の探索過程](search.gif)
+![three-col fixtureの探索過程](search.gif)
 
-詳しいことが知りたければ`doc/SPEC.md`に何か書いてあります（エージェントによる執筆）。
+詳しい仕様は`docs/SPEC.md`にある。
 
 ## ざっくりとした使い方
 
@@ -35,15 +35,11 @@ $ ./target/release/table-width-opt extract --tex ../../book/book.tex --list
 
 ## 人間による試行に便利なオプション
 
-探索では、各列に右余白ができないように切り詰める→セル内の改行がなるべくバランスするような幅を探索する、という処理を繰り返す。
-したがって、「初期値の状態でセル内にどんな感じに改行が発生するか」によって結果が大きく変わる。
-とくに`l`や`r`といった古い列指定子では、LaTeXがそれらで組んだ結果が初期値になることから、いまいちな結果になることが多い。
+入力に`l`、`c`、`r`など幅のない列が含まれるときは、27pcから幅のある列の合計を引いた残りを等分した`p{}`列にして初回計測を行う。
+初期の列幅を明示して試したいときは、`--colspec '...'`を使う。
 
-逆に言うと、初期値をうまく設定することで最終的な列間の重みをいい感じに調整できる可能性がある。
-そのためのオプションとして``--colspec '...`が用意されている。
-
-なお、人間による試行では探索の回数（デフォルトは24で、これが最大）も指定したいことが多いので、`--max-iter `というオプションも用意されている。
-また、最終的な組版結果をPDFで見たいことも多いので、`--out-pdf out.pdf`というオプションもある。
+探索の反復上限（既定は24）を変えるには、`--max-iter`を指定する。
+最終的な組版結果をPDFで見たいときは、`--out-pdf out.pdf`を指定する。
 
 試行錯誤にあたって途中経過を観察するには、このへんのサブコマンドを使うとよい。
 
@@ -62,7 +58,7 @@ $ cargo build --release
 
 - Rust 2021
 - [Z3](https://github.com/Z3Prover/z3)（`libz3`。ビルド時に`cmake`が必要になることがあります）
-- PDF計測: [pdfium-render](https://crates.io/crates/pdfium-render)（システムのpdfium共有ライブラリ）
+- PDF計測：[pdfium-render](https://crates.io/crates/pdfium-render)（実行時のカレントディレクトリに`libpdfium.so`が必要）
 
 テストではPDF計測のための回帰用フィクスチャ`tests/fixtures/`を使う。
 

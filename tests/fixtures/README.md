@@ -24,4 +24,4 @@
 
 ## 探索トレイル
 
-`three-col/do.sh`は`table.tex`に対して`optimize`を回し、探索中のPDFを`three-col/optimize/`へ残します（`initial.pdf`、`candidate-iter*-*.pdf`、`optimized.pdf`）。
+`optimize`を`--work-dir`付きで実行すると、探索中のPDFが作業ディレクトリへ残る（`initial.pdf`、`candidate-iter*-*.pdf`、`real-baseline.pdf`、`real-candidate-*.pdf`）。

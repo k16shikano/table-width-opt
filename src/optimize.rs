@@ -248,11 +248,13 @@ pub fn run(
                     compile_candidates.len()
                 ));
                 let candidate_colspec = apply_solution(&colspec_template, solution)?;
+                let candidate_pdf =
+                    work_dir.join(format!("candidate-iter{iter}-{candidate_index}.pdf"));
                 let candidate_report = match evaluate_colspec(
                     preamble,
                     table_body,
                     &candidate_colspec.format(),
-                    &measure_pdf,
+                    &candidate_pdf,
                     texinputs,
                     expected_cols,
                     &weights,
